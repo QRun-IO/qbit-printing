@@ -8,8 +8,10 @@ change (extension 2.4.0, wire v1, subprotocol unchanged). The server now runs on
 process-identity and scoped-session fixes the Forge cohort depends on). CI moves from the
 `qrun-release` caller and trusted publisher to the shared `ci-workflows` Maven workflow,
 which resolves QQQ from the Gitea registry with the job token and publishes `vX.Y.Z` tags
-straight to it; third-party dependencies still resolve through the Maven Central mirror
-until the registry proxies them. Same test gate (`-Pui-demo verify`).
+straight to it. The ui-demo frontend (`qqq-frontend-next` 1.0.0-RC.37) was mirrored into the
+registry byte-for-byte from Central, so every QRun artifact resolves from Gitea; third-party
+dependencies still resolve through the Maven Central mirror until the registry proxies them.
+Same test gate (`-Pui-demo verify`).
 
 ## 1.1.1
 
