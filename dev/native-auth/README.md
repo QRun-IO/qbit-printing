@@ -81,6 +81,34 @@ pairing, job, print operation or fabricated user session. Released RC.20 lacks
 the native-session grant; this experiment must stay opt-in until an appropriate
 immutable upstream tuple is published and separately adopted.
 
+## Retargeting to a new immutable tuple
+
+The pins live in several files. Do not edit them by hand. Obtain the immutable
+core commit, the SHA-256 of its GitHub source archive and its Maven base version
+from the release owner, then run:
+
+```powershell
+pwsh ./dev/Set-NativeAuthPins.ps1 -CoreCommit <40 hex> -CoreArchiveSha256 <64 hex> -CoreVersionBase <x.y.z>
+Invoke-Pester ./dev/tests/NativeAuthPins.Tests.ps1, ./dev/tests/NativeAuth.Tests.ps1
+```
+
+The script needs no network and fails unless every current pin was found and
+replaced; the Pester drift test then proves all copies agree. The fixture still
+requires the upstream API to report exactly the version in
+`client/NativeAuthDiscovery.cs` (currently 1.9.0) with `nativeSessionLogin`. If a
+new tuple reports another API version the full run fails at discovery; change
+that gate and its twelve fake-HTTP cases deliberately, with the reason, rather
+than loosening them. Never replace shared Maven artifacts: the build installs
+only into the image's `/candidate-maven`.
+
+## What this profile does not establish
+
+Fixture passes are separate from three open qualifications and must be reported
+separately: the installed Windows browser sign-in with the connector's private
+URI callback, long-lived (months) unattended grant renewal against a real
+provider, and the final Echo cohort including scanner/RF devices. This profile
+tests none of them.
+
 ## Recorded local qualification
 
 On 2026-11-01 the full disposable profile passed all eight checks and exited zero.

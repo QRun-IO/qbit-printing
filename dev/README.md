@@ -9,7 +9,7 @@ Core source archive. Java and .NET run inside Docker; neither host SDK is requir
 
 ## Start, test and stop
 
-From the repository root, the default command runs 65 S3 checks and 40 network
+From the repository root, the default command runs 77 S3 checks and 40 network
 jobs, saves protected reports, and removes its containers and synthetic volumes:
 
 ```powershell

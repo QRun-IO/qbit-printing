@@ -475,7 +475,7 @@ try
    $clientResult = Get-Content (Join-Path $reports 'result.json') -Raw | ConvertFrom-Json
    $serverResult = Get-Content (Join-Path $reports 'server-result.json') -Raw | ConvertFrom-Json
    $s3Result = Get-Content (Join-Path $reports 's3-results.json') -Raw | ConvertFrom-Json
-   if (!$clientResult.success -or !$serverResult.success -or !$s3Result.passed -or $clientResult.jobs -ne $Workload -or @($s3Result.checks).Count -ne 65)
+   if (!$clientResult.success -or !$serverResult.success -or !$s3Result.passed -or $clientResult.jobs -ne $Workload -or @($s3Result.checks).Count -ne 77)
    {
       throw 'Result invariants failed.'
    }
