@@ -122,8 +122,9 @@ public final class PrintingRealtimeRoutes implements QJavalinRouteProviderInterf
             // that lowercases header names would otherwise leave the device null on connect. Resolve it once here, after
             // authorization, and carry it on the connection.
             context.attribute(DEVICE_ATTRIBUTE, Objects.requireNonNull(context.header(PrintingAgentAuthorization.DEVICE_HEADER), "authorized upgrade without a device header"));
-            String cookieName = context.cookie("sessionId") != null && !context.cookie("sessionId").isBlank() ? "sessionId" : "sessionUUID";
-            context.attribute("printingRealtimeCredential", new Credential(cookieName, context.cookie(cookieName), context.header(PrintingAgentAuthorization.TOKEN_HEADER), context.header("X-QQQ-Client")));
+            String bearer = bearer(context);
+            String cookieName = bearer != null ? BEARER_CONTEXT_KEY : context.cookie("sessionId") != null && !context.cookie("sessionId").isBlank() ? "sessionId" : "sessionUUID";
+            context.attribute("printingRealtimeCredential", new Credential(cookieName, bearer != null ? bearer : context.cookie(cookieName), context.header(PrintingAgentAuthorization.TOKEN_HEADER), context.header("X-QQQ-Client")));
          }
          catch(Exception exception)
          {
@@ -251,14 +252,28 @@ public final class PrintingRealtimeRoutes implements QJavalinRouteProviderInterf
    }
 
 
+   /***************************************************************************
+    ** The bearer token of an upgrade request, or null. A print station has no
+    ** stored session: it presents the access token its identity provider gave
+    ** it. Any other Authorization scheme is not a credential for this route.
+    ***************************************************************************/
+   private static @Nullable String bearer(Context context)
+   {
+      String authorization = context.header("Authorization");
+      return authorization != null && authorization.regionMatches(true, 0, "Bearer ", 0, 7) && !authorization.substring(7).isBlank() ? authorization.substring(7).strip() : null;
+   }
+
+
    /** Reject query credentials, non-session authentication and foreign origins. */
 
 
    private static void validateUpgrade(Context context)
    {
+      boolean cookie = (context.cookie("sessionUUID") != null && !context.cookie("sessionUUID").isBlank()) || (context.cookie("sessionId") != null && !context.cookie("sessionId").isBlank());
+      // Exactly one credential: a person's session cookie, or a print station's bearer token. Never both, and never another scheme.
       if(context.queryString() != null || !SUBPROTOCOL.equals(context.header("Sec-WebSocket-Protocol"))
-         || ((context.cookie("sessionUUID") == null || context.cookie("sessionUUID").isBlank()) && (context.cookie("sessionId") == null || context.cookie("sessionId").isBlank()))
-         || context.header("Authorization") != null || context.header("x-api-key") != null || context.header("X-QQQ-In-Process-Session") != null)
+         || cookie == (bearer(context) != null) || (context.header("Authorization") != null && bearer(context) == null)
+         || context.header("x-api-key") != null || context.header("X-QQQ-In-Process-Session") != null)
       {
          throw new PrintingException(403, "A signed-in session cookie and the printing subprotocol are required");
       }
@@ -282,7 +297,21 @@ public final class PrintingRealtimeRoutes implements QJavalinRouteProviderInterf
    private void authorize(Context context) throws Exception
    {
       ExecutorSessionUtils.setupSession(context, instance);
+      requireStationForBearer(bearer(context) != null);
       PrintingAgentAuthorization.device(context.header(PrintingAgentAuthorization.DEVICE_HEADER), context.header(PrintingAgentAuthorization.TOKEN_HEADER), false);
+   }
+
+
+   /***************************************************************************
+    ** A bearer token holds this channel only for a print station. A person,
+    ** whatever their role, holds it with the session they signed in to.
+    ***************************************************************************/
+   private static void requireStationForBearer(boolean bearer) throws QPermissionDeniedException
+   {
+      if(bearer && !PrintingStationAuthorization.isStation())
+      {
+         throw new QPermissionDeniedException("Only a print station holds the realtime channel with a bearer token");
+      }
    }
 
 
@@ -300,6 +329,10 @@ public final class PrintingRealtimeRoutes implements QJavalinRouteProviderInterf
       return configured;
    }
 
+
+
+   /** The authentication-context key QQQ modules read a bearer access token from. */
+   private static final String BEARER_CONTEXT_KEY = "accessToken";
 
 
    /** Only transport credentials survive upgrade; user roles and session authority are never cached. */
@@ -434,6 +467,8 @@ public final class PrintingRealtimeRoutes implements QJavalinRouteProviderInterf
             throw new QPermissionDeniedException("The current client channel is not allowed");
          }
          session.setClientChannel(channel == null ? null : channel.strip());
+         // A station's token is verified again here on every operation: once it expires the channel ends and the station reconnects with a new one.
+         requireStationForBearer(BEARER_CONTEXT_KEY.equals(credential.cookieName));
          PrintingAgentAuthorization.device(device, credential.proof, false);
       }
 

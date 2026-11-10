@@ -53,18 +53,23 @@ public class PrintingReadPermission extends PrintingAdminPermission
 
 
    /***************************************************************************
-    ** Require the read grant of the table and reject generic writes from everybody.
+    ** Require the read grant of the table (or, inside a device request, the
+    ** print station that proved its device) and reject generic writes from everybody.
     ***************************************************************************/
    @Override
    public void checkPermissionsThrowing(AbstractActionInput input, @Nullable MetaDataWithPermissionRules metadata) throws QPermissionDeniedException
    {
-      if(metadata instanceof com.kingsrook.qqq.backend.core.model.metadata.tables.QTableMetaData table && OPERATOR_READABLE.contains(table.getName()))
+      // A print station that proved its device in this request reads through the device routes only, and they confine it to that device's rows.
+      if(PrintingStationAuthorization.provedDevice() == null)
       {
-         new PrintingOperatorPermission().checkPermissionsThrowing(input, metadata);
-      }
-      else
-      {
-         super.checkPermissionsThrowing(input, metadata);
+         if(metadata instanceof com.kingsrook.qqq.backend.core.model.metadata.tables.QTableMetaData table && OPERATOR_READABLE.contains(table.getName()))
+         {
+            new PrintingOperatorPermission().checkPermissionsThrowing(input, metadata);
+         }
+         else
+         {
+            super.checkPermissionsThrowing(input, metadata);
+         }
       }
       if(input != null && !isRead(input))
       {

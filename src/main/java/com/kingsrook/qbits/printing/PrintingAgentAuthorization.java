@@ -36,14 +36,17 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 
-/** Secondary proof binds a device to the already authenticated native QQQ principal. */
+/**
+ * Secondary proof binds a device to the already authenticated native QQQ principal: the person who paired it, or the print
+ * station identity it enrolled as (PrintingStationAuthorization).
+ */
 public final class PrintingAgentAuthorization
 {
    public static final String DEVICE_HEADER = "X-QQQ-Device-Id";
    public static final String TOKEN_HEADER = "X-QQQ-Device-Token";
 
 
-   /** No independent authentication module or permanent service user. */
+   /** No independent authentication module: a person or a station identity is always authenticated by the host first. */
    private PrintingAgentAuthorization()
    {
    }
@@ -52,6 +55,10 @@ public final class PrintingAgentAuthorization
    /** Bind only on the explicit endpoint; all ordinary requests require the existing owner. */
    public static String device(String id, String token, boolean bind) throws Exception
    {
+      if(PrintingStationAuthorization.isStation())
+      {
+         return PrintingStationAuthorization.device(id, token, bind);
+      }
       String principal = PrintingControlAuthorization.principal();
       PrintingControlAuthorization.record(PrintingTables.DEVICE, id);
       PrintingProcesses.currentService().authorizeAgent(id, token, principal, bind);
