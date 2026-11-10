@@ -35,6 +35,9 @@
       <!-- H2 2.4.240 fixes close-time compaction data loss (upstream #4247 / #4249). -->
       <dependency><groupId>com.h2database</groupId><artifactId>h2</artifactId><version>2.4.240</version><scope>runtime</scope></dependency>
       <dependency><groupId>org.junit.jupiter</groupId><artifactId>junit-jupiter</artifactId><version>6.0.1</version><scope>test</scope></dependency>
+      <!-- Real PostgreSQL for the tests whose claim, lease and row-lock SQL must be proven on the production database (needs Docker). -->
+      <dependency><groupId>org.testcontainers</groupId><artifactId>testcontainers</artifactId><version>2.0.3</version><scope>test</scope></dependency>
+      <dependency><groupId>org.postgresql</groupId><artifactId>postgresql</artifactId><version>42.7.8</version><scope>test</scope></dependency>
    </dependencies>
    <profiles><profile><id>ui-demo</id><dependencies>
       <dependency><groupId>com.kingsrook.qqq</groupId><artifactId>qqq-frontend-next</artifactId><version>1.0.0-RC.38</version><scope>runtime</scope></dependency>

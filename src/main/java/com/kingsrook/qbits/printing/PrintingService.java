@@ -125,6 +125,47 @@ public class PrintingService
    }
 
 
+   /** The durable record of each device's one realtime connection, shared by every node using this database. */
+   PrintingRealtimeConnections realtimeConnections()
+   {
+      return new PrintingRealtimeConnections(dataSource, tenantId);
+   }
+
+
+   /***************************************************************************
+    ** Whether the database holds something a connection has not been told:
+    ** a newer desired state or settings revision than it last sent, a pending
+    ** command, or a job a claim would hand out now. A connection asks on each
+    ** heartbeat, so a commit wakeup that never arrived (it was published on
+    ** another node while the shared bus was unavailable) costs at most one
+    ** heartbeat interval. Read only; it takes no row lock.
+    ***************************************************************************/
+   boolean realtimePending(String deviceId, long sentState, long sentSettings) throws SQLException
+   {
+      try(Connection connection = dataSource.getConnection())
+      {
+         List<JSONObject> rows = query(connection, "SELECT d.dispatch_paused, d.connection_state, d.control_capabilities, d.control_revision, s.realtime_revision FROM printing_device d JOIN printing_settings s ON s.tenant_id=d.tenant_id"
+            + " WHERE d.tenant_id=? AND d.id=? AND d.enabled=1 AND d.revoked_at IS NULL AND d.removed_at IS NULL", tenantId, deviceId);
+         if(rows.isEmpty())
+         {
+            return false;
+         }
+         JSONObject control = rows.getFirst();
+         if(control.getLong("control_revision") != sentState || control.getLong("realtime_revision") != sentSettings)
+         {
+            return true;
+         }
+         if(!query(connection, "SELECT id FROM printing_device_command WHERE tenant_id=? AND device_id=? AND status='PENDING' AND (expires_time>=? OR (expires_time IS NULL AND expires_at>=?)) AND (action<>'REFRESH_INVENTORY' OR ?='CONNECTED') LIMIT 1",
+            tenantId, deviceId, PrintingTimes.now(), Instant.now().toString(), control.getString("connection_state")).isEmpty())
+         {
+            return true;
+         }
+         JSONObject candidate = dispatchCandidate(connection, deviceId, null, control);
+         return candidate != null && mediaSupported(candidate, control);
+      }
+   }
+
+
    /** A host may share this event bus across services using the same database. */
    public PrintingService withRealtimeBus(PrintingRealtimeBus bus)
    {
@@ -357,6 +398,7 @@ public class PrintingService
          }
          PrintingAdmission.initialize(connection);
          PrintingDeviceControls.initialize(connection);
+         PrintingRealtimeConnections.initialize(connection);
          update(connection, "ALTER TABLE printing_device ADD COLUMN IF NOT EXISTS bound_user_id VARCHAR(200)");
          dropJobDeviceForeignKey(connection);
          widenColumn(connection, "printing_device", "name", 1024);
@@ -1958,6 +2000,26 @@ public class PrintingService
    /** Native adapters authorize one exact job and printer before this locked dispatch transition. */
    public JSONObject claimForJob(String deviceId, @Nullable String authorizedJobId) throws SQLException
    {
+      return claimAttempt(deviceId, authorizedJobId).response();
+   }
+
+
+   /** One claim's wire response, and whether this call moved the job from QUEUED to CLAIMED (false for an empty queue or a replayed assignment). */
+   record ClaimAttempt(JSONObject response, boolean transitioned)
+   {
+   }
+
+
+   /***************************************************************************
+    ** Claim under the device row lock, which serializes every claim, cancel
+    ** and event for the device across all nodes sharing the database. The
+    ** status guard on the update makes the QUEUED to CLAIMED transition
+    ** happen once even for a writer that did not take that lock: a job is
+    ** handed out by exactly one transition, and every later claim replays the
+    ** same assignment until the device records RECEIVED.
+    ***************************************************************************/
+   ClaimAttempt claimAttempt(String deviceId, @Nullable String authorizedJobId) throws SQLException
+   {
       try(Connection connection = dataSource.getConnection())
       {
          connection.setAutoCommit(false);
@@ -1967,32 +2029,30 @@ public class PrintingService
             query(connection, "SELECT id FROM printing_device WHERE id=? FOR UPDATE", deviceId);
             requireDevice(connection, deviceId);
             JSONObject control = query(connection, "SELECT dispatch_paused,connection_state,control_capabilities FROM printing_device WHERE tenant_id=? AND id=?", tenantId, deviceId).getFirst();
-            if(control.getInt("dispatch_paused") == 1 || !"CONNECTED".equals(control.getString("connection_state")))
-            {
-               connection.commit();
-               return new JSONObject().put("job", JSONObject.NULL);
-            }
             // The oldest job first, by its creation date-time; a job queued through a node of the previous version gets its date-time from its text here.
             syncQueue(connection, deviceId);
-            List<JSONObject> candidates = query(connection, "SELECT j." + JOB_COLUMNS.replace(", ", ", j.") + " FROM printing_job j JOIN printing_printer p ON p.device_id=j.device_id AND p.printer_id=j.printer_id WHERE j.tenant_id=? AND j.device_id=? AND p.enabled=1 AND p.available=1 AND p.removed_at IS NULL AND j.status IN ('QUEUED','CLAIMED') AND ((j.format='PDF' AND p.formats LIKE '%\"PDF\"%') OR (j.format='ZPL' AND p.formats LIKE '%\"ZPL\"%'))" + (authorizedJobId == null ? "" : " AND j.id=?") + " ORDER BY j.created_time, j.id LIMIT 1", authorizedJobId == null ? new Object[] { tenantId, deviceId } : new Object[] { tenantId, deviceId, authorizedJobId });
-            if(candidates.isEmpty())
+            JSONObject selected = dispatchCandidate(connection, deviceId, authorizedJobId, control);
+            if(selected == null)
             {
                connection.commit();
-               return new JSONObject().put("job", JSONObject.NULL);
+               return new ClaimAttempt(new JSONObject().put("job", JSONObject.NULL), false);
             }
-            JSONObject selected = candidates.getFirst();
-            if(new JSONObject(selected.getString("options_json")).has("mediaProfile")
-               && !new JSONArray(control.optString("control_capabilities", "[]")).toList().contains("printer-media-v1"))
+            if(!mediaSupported(selected, control))
             {
                throw new PrintingException(409, "This job requires an agent that validates printer media profiles");
             }
+            boolean transitioned = false;
             if("QUEUED".equals(selected.getString("status")))
             {
-               update(connection, "UPDATE printing_job SET status='CLAIMED', modify_date=? WHERE id=?", PrintingTimes.now(), selected.getString("id"));
+               if(update(connection, "UPDATE printing_job SET status='CLAIMED', modify_date=? WHERE id=? AND tenant_id=? AND status='QUEUED'", PrintingTimes.now(), selected.getString("id"), tenantId) != 1)
+               {
+                  throw new PrintingException(409, "The job changed before it could be claimed");
+               }
                selected.put("status", "CLAIMED");
+               transitioned = true;
             }
             connection.commit();
-            return new JSONObject().put("job", job(selected));
+            return new ClaimAttempt(new JSONObject().put("job", job(selected)), transitioned);
          }
          catch(Exception exception)
          {
@@ -2000,6 +2060,32 @@ public class PrintingService
             throw exception;
          }
       }
+   }
+
+
+   /***************************************************************************
+    ** The one job a claim would hand this device now: the oldest QUEUED or
+    ** CLAIMED job for an approved, exposed printer that accepts its format.
+    ** Null while dispatch is paused, the device is asked to disconnect or
+    ** nothing qualifies. The claim and the heartbeat reconciliation share it,
+    ** so a connection is only told about work a claim would return.
+    ***************************************************************************/
+   private @Nullable JSONObject dispatchCandidate(Connection connection, String deviceId, @Nullable String authorizedJobId, JSONObject control) throws SQLException
+   {
+      if(control.getInt("dispatch_paused") == 1 || !"CONNECTED".equals(control.getString("connection_state")))
+      {
+         return null;
+      }
+      List<JSONObject> candidates = query(connection, "SELECT j." + JOB_COLUMNS.replace(", ", ", j.") + " FROM printing_job j JOIN printing_printer p ON p.device_id=j.device_id AND p.printer_id=j.printer_id WHERE j.tenant_id=? AND j.device_id=? AND p.enabled=1 AND p.available=1 AND p.removed_at IS NULL AND j.status IN ('QUEUED','CLAIMED') AND ((j.format='PDF' AND p.formats LIKE '%\"PDF\"%') OR (j.format='ZPL' AND p.formats LIKE '%\"ZPL\"%'))" + (authorizedJobId == null ? "" : " AND j.id=?") + " ORDER BY j.created_time, j.id LIMIT 1", authorizedJobId == null ? new Object[] { tenantId, deviceId } : new Object[] { tenantId, deviceId, authorizedJobId });
+      return candidates.isEmpty() ? null : candidates.getFirst();
+   }
+
+
+   /** A job that names a media profile needs an agent that validates it. */
+   private static boolean mediaSupported(JSONObject job, JSONObject control)
+   {
+      return !new JSONObject(job.getString("options_json")).has("mediaProfile")
+         || new JSONArray(control.optString("control_capabilities", "[]")).toList().contains("printer-media-v1");
    }
 
 

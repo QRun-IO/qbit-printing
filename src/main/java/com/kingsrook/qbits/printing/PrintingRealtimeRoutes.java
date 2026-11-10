@@ -36,6 +36,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import com.kingsrook.qqq.backend.core.actions.profile.UserProfiles;
+import com.kingsrook.qqq.backend.core.cluster.QNodeRoles;
 import com.kingsrook.qqq.backend.core.context.QContext;
 import com.kingsrook.qqq.backend.core.exceptions.QAuthenticationException;
 import com.kingsrook.qqq.backend.core.exceptions.QPermissionDeniedException;
@@ -55,7 +56,18 @@ import org.json.JSONObject;
 import org.jspecify.annotations.Nullable;
 
 
-/** Current-user authenticated outbound channels. SQL is authoritative; notifications are only wakeups. */
+/***************************************************************************
+ ** Current-user authenticated outbound channels. SQL is authoritative;
+ ** notifications are only wakeups.
+ **
+ ** Several nodes of one application may each run this provider over the same
+ ** database. A device holds one connection, on one node, and that connection
+ ** is recorded on the device row (PrintingRealtimeConnections), so a claim
+ ** that reaches another node is judged by the same durable state. Commit
+ ** wakeups travel between nodes on the application's QQQ realtime bus, which
+ ** this provider joins when it starts; each connection also reconciles with
+ ** the database on every heartbeat, so a wakeup the bus lost is only late.
+ ***************************************************************************/
 public final class PrintingRealtimeRoutes implements QJavalinRouteProviderInterface, AutoCloseable
 {
    public static final String PATH = "/qqq/v1/qbit/printing/device/realtime";
@@ -66,7 +78,10 @@ public final class PrintingRealtimeRoutes implements QJavalinRouteProviderInterf
    private final Map<String, Channel> channels = new ConcurrentHashMap<>();
    private final ExecutorService workers = Executors.newVirtualThreadPerTaskExecutor();
    private final AutoCloseable subscription;
+   private final AutoCloseable gapSubscription;
+   private final String node = QNodeRoles.nodeId();
    private @MonotonicNonNull QInstance instance;
+   private @Nullable AutoCloseable sharedBus;
 
 
    /** Register this provider alongside the host's ordinary native QQQ endpoints. */
@@ -81,6 +96,8 @@ public final class PrintingRealtimeRoutes implements QJavalinRouteProviderInterf
             channels.values().stream().filter(channel -> device == null || device.equals(channel.device)).forEach(Channel::changed);
          }
       });
+      // The shared bus says it may have lost messages: every connection held here re-reads the database.
+      gapSubscription = service.getRealtimeBus().subscribeGaps(() -> channels.values().forEach(Channel::changed));
    }
 
 
@@ -94,6 +111,7 @@ public final class PrintingRealtimeRoutes implements QJavalinRouteProviderInterf
    @Override
    public void acceptJavalinConfig(JavalinConfig config)
    {
+      joinSharedBus();
       config.routes.wsBeforeUpgrade(PATH, context ->
       {
          try
@@ -109,7 +127,8 @@ public final class PrintingRealtimeRoutes implements QJavalinRouteProviderInterf
          }
          catch(Exception exception)
          {
-            throw new HttpResponseException(exception instanceof QAuthenticationException ? 401 : 403, "Realtime authentication or origin denied", Map.of());
+            int status = upgradeStatus(exception);
+            throw new HttpResponseException(status, status == 503 ? "Realtime authorization is temporarily unavailable" : "Realtime authentication or origin denied", Map.of());
          }
          finally
          {
@@ -123,12 +142,16 @@ public final class PrintingRealtimeRoutes implements QJavalinRouteProviderInterf
             String device = Objects.requireNonNull(context.attribute(DEVICE_ATTRIBUTE), "WebSocket connected without the authorized device attribute");
             Channel next = new Channel(context, device, context.attribute("printingRealtimeCredential"));
             next.policy = service.realtimePolicy();
+            // The device row names the one connection every node honors. Taking it here fences a connection another node still holds.
+            service.realtimeConnections().acquire(device, next.generation, node, next.leaseExpiry());
             Channel previous = channels.put(device, next);
             if(previous != null)
             {
                previous.stop("Connection replaced");
             }
             service.getRealtimeBus().acquire(service.getTenantId(), device, next.generation, () -> next.stop("Connection replaced"));
+            // Tell the other nodes now, so one still holding the previous socket of this device closes it without waiting for its next frame.
+            service.getRealtimeBus().publish(service.getTenantId(), device);
             context.session.setMaxTextMessageSize(next.policy.get("maxFrameBytes"));
             context.session.setMaxBinaryMessageSize(0);
             context.session.setIdleTimeout(Duration.ofMillis(next.policy.get("webSocketHandshakeTimeoutMillis")));
@@ -175,13 +198,53 @@ public final class PrintingRealtimeRoutes implements QJavalinRouteProviderInterf
    }
 
 
-   /** Gate native claims on acknowledged current settings. */
+   /***************************************************************************
+    ** Join the application's QQQ realtime bus once the host has supplied its
+    ** instance, so commit wakeups cross nodes. On one node that bus is in
+    ** memory and nothing changes.
+    ***************************************************************************/
+   private synchronized void joinSharedBus()
+   {
+      if(sharedBus == null && instance != null)
+      {
+         sharedBus = service.getRealtimeBus().join(instance);
+      }
+   }
 
 
+   /***************************************************************************
+    ** Refuse an upgrade as retryable (503) when the database could not answer,
+    ** as sign-in required (401) when the session is not accepted, and as
+    ** denied (403) otherwise. A client stops and asks for a person on 401 and
+    ** 403, so an outage must never be reported as either.
+    ***************************************************************************/
+   static int upgradeStatus(Exception exception)
+   {
+      for(Throwable cause = exception; cause != null; cause = cause.getCause())
+      {
+         if(cause instanceof java.sql.SQLException)
+         {
+            return 503;
+         }
+      }
+      return exception instanceof QAuthenticationException ? 401 : 403;
+   }
+
+
+   /***************************************************************************
+    ** Gate native claims on acknowledged current state and settings. The
+    ** connection held here answers for itself. A claim that reached a node
+    ** which does not hold the device's connection is accepted when the device
+    ** row shows a live, ready connection on another node.
+    ***************************************************************************/
    private void requireReady(String device) throws java.sql.SQLException
    {
       Channel channel = channels.get(device);
-      if(channel == null || !channel.ready(service.getRealtimeSettings().getLong("revision")))
+      if(channel != null && channel.ready(service.getRealtimeSettings().getLong("revision")))
+      {
+         return;
+      }
+      if(!service.realtimeConnections().readyElsewhere(device, channel == null ? null : channel.generation, System.currentTimeMillis()))
       {
          throw new PrintingException(409, "An authenticated realtime connection must apply current state and settings before claiming work");
       }
@@ -273,6 +336,17 @@ public final class PrintingRealtimeRoutes implements QJavalinRouteProviderInterf
       try
       {
          subscription.close();
+         gapSubscription.close();
+         AutoCloseable joined;
+         synchronized(this)
+         {
+            joined = sharedBus;
+            sharedBus = null;
+         }
+         if(joined != null)
+         {
+            joined.close();
+         }
       }
       catch(Exception exception)
       {
@@ -364,6 +438,63 @@ public final class PrintingRealtimeRoutes implements QJavalinRouteProviderInterf
       }
 
 
+      /** The lease this connection writes on its device row: one heartbeat timeout from now, renewed on every heartbeat. */
+      private long leaseExpiry()
+      {
+         return System.currentTimeMillis() + policy.get("heartbeatTimeoutSeconds") * 1000;
+      }
+
+
+      /** Extend the device row lease. A connection that another node replaced learns it here and stops. */
+      private boolean renew() throws java.sql.SQLException
+      {
+         if(service.realtimeConnections().renew(device, generation, leaseExpiry()))
+         {
+            return true;
+         }
+         stop("Connection replaced");
+         return false;
+      }
+
+
+      /***************************************************************************
+       ** Heartbeat reconciliation. Keep the lease, then ask the database whether
+       ** anything was committed that this connection has not been told (a commit
+       ** on another node whose wakeup never arrived). If so, run the ordinary
+       ** wakeup; otherwise only printer approval is compared. An idle device
+       ** costs a few indexed reads per heartbeat and receives no frame.
+       ***************************************************************************/
+      private void reconcile() throws Exception
+      {
+         if(!renew())
+         {
+            return;
+         }
+         long state;
+         long settings;
+         synchronized(this)
+         {
+            state = sentState;
+            settings = sentSettings;
+         }
+         if(service.realtimePending(device, state, settings))
+         {
+            changed();
+         }
+         else
+         {
+            printers(true, false);
+         }
+      }
+
+
+      /** Everything sent on this connection has been acknowledged by the device. */
+      private synchronized boolean caughtUp()
+      {
+         return hello != null && appliedState == sentState && appliedSettings == sentSettings;
+      }
+
+
       /** Read synchronized connection application state. */
 
 
@@ -448,6 +579,10 @@ public final class PrintingRealtimeRoutes implements QJavalinRouteProviderInterf
                authorizeCurrent();
                if(frame == null)
                {
+                  if(!renew())
+                  {
+                     return;
+                  }
                   snapshot(false, helloPayload());
                }
                else
@@ -514,6 +649,12 @@ public final class PrintingRealtimeRoutes implements QJavalinRouteProviderInterf
                   appliedState = state;
                   appliedSettings = settings;
                }
+               // Durable readiness lets a claim that reaches another node pass its gate; only the connection named on the row may set it.
+               if(caughtUp() && !service.realtimeConnections().ready(device, generation, leaseExpiry()))
+               {
+                  stop("Connection replaced");
+                  return;
+               }
                changed();
             }
             case "JOB_EVENT" ->
@@ -543,6 +684,7 @@ public final class PrintingRealtimeRoutes implements QJavalinRouteProviderInterf
             {
                service.realtimeContact(device);
                send("PONG", new JSONObject().put("serverTime", Instant.now().toString()));
+               reconcile();
                return;
             }
             default -> throw new PrintingException(400, "Unsupported realtime message");
@@ -745,16 +887,29 @@ public final class PrintingRealtimeRoutes implements QJavalinRouteProviderInterf
       /** Fence and remove this connection without affecting a replacement. */
 
 
-      private synchronized void stop(String reason)
+      private void stop(String reason)
       {
-         if(!stopped)
+         synchronized(this)
          {
+            if(stopped)
+            {
+               return;
+            }
             stopped = true;
             mailbox.clear();
             queuedBytes = 0;
             channels.remove(device, this);
             service.getRealtimeBus().release(service.getTenantId(), device, generation);
             socket.closeSession(1008, reason);
+         }
+         try
+         {
+            service.realtimeConnections().release(device, generation);
+         }
+         catch(java.sql.SQLException | RuntimeException exception)
+         {
+            // The row is cleared only by its own connection; one that could not clear it is forgotten when its lease expires.
+            System.getLogger(PrintingRealtimeRoutes.class.getName()).log(System.Logger.Level.WARNING, "Realtime connection record was not cleared: " + exception.getClass().getSimpleName());
          }
       }
    }

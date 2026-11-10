@@ -106,6 +106,7 @@ public class PrintingQBitProducer implements QBitProducer
       devices.withField(new QFieldMetaData("control_version", QFieldType.INTEGER).withLabel("Agent control version"));
       devices.withField(new QFieldMetaData("control_capabilities", QFieldType.STRING).withLabel("Agent control capabilities"));
       devices.withField(new QFieldMetaData("control_last_poll_time", QFieldType.DATE_TIME).withLabel("Last control connection"));
+      devices.withField(new QFieldMetaData("realtime_connection_node", QFieldType.STRING).withLabel("Realtime connection node"));
       devices.withField(new QFieldMetaData("revoked_time", QFieldType.DATE_TIME).withLabel("Access revoked at"));
       devices.withVirtualField(new QVirtualFieldMetaData("device_status", QFieldType.STRING).withLabel(PrintingNames.STATION + " status").withPossibleValueSourceName("printing_deviceStatus").withIsQuerySelectable(true));
       devices.withVirtualField(new QVirtualFieldMetaData("control_status", QFieldType.STRING).withLabel("Control application").withPossibleValueSourceName("printing_controlApplication").withIsQuerySelectable(true));
