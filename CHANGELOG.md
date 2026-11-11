@@ -38,6 +38,103 @@ printing schema must add one column before deploying this version** (below).
   QQQ cannot read the Print jobs table. Apply the schema step first; the previous library
   keeps working on the new schema.
 
+### Delete print stations and printers; "Print station"; grouped reads
+
+No wire or contract change (extension 2.4.0, wire v1, subprotocol unchanged); connectors need
+no update. **Schema change: a host that owns the printing schema applies the step below
+before deploying this version.**
+
+- **Names.** The computer that runs the print client is a **Print station** in every label,
+  action, preview, home page text and process message (it was "Print device", which read like
+  the printer). **Printer** is unchanged. The words live in `PrintingNames`; a different
+  choice is one edit there. Table, field and process names (`printing_device`,
+  `printingEnrollDevice`, ...), the HTTP API texts and the agent protocol are unchanged.
+  Changed labels a host may have help or tests for: tables **Print stations** and **Print
+  station control history**; actions **Enroll a print station**, **Disconnect print
+  stations**, **Reconnect print stations**, **Revoke print station access**, **Remove print
+  station**; the enrollment field `deviceName` is **Computer name**.
+- **Delete print stations** (`printingDeleteDevices`) and **Delete printers**
+  (`printingDeleteSelectedPrinters`), on the list selection and on the record screen. Each
+  asks for a confirmation, then shows what will happen (printers that go with a station,
+  queued jobs canceled, jobs closed as outcome unknown, finished jobs kept) and names every
+  record it will not delete, with the reason. Service: `PrintingService.deleteDevice(deviceId,
+  actor)`, `deletePrinter(printerRowId, actor)`, and the read-only `deviceDeletionPlan` /
+  `printerDeletionPlan`.
+  - A station is first revoked through the existing REVOKE control (credential rotated,
+    disconnected, pending commands closed), then, in one transaction: its queued jobs become
+    `FAILED` ("Canceled before dispatch: its print station was deleted"); jobs it was sent
+    without a reported result (`CLAIMED`, `RECEIVED`, `SUBMITTING`) become `OUTCOME_UNKNOWN`;
+    each of those gets a `printing_event` row (`event_origin` `SERVER_DELETION`) naming the
+    actor; its control receipts, its printers and the station row are deleted.
+  - A printer: its queued jobs are canceled and its sent-but-unreported jobs closed the same
+    way; the printer row is deleted; its station stays in service.
+  - Refused, per record: a station (or a printer on a station) that holds a live credential,
+    shows as ONLINE or PAUSED and has jobs in `CLAIMED`, `RECEIVED` or `SUBMITTING`. Wait, or
+    use Disconnect or Revoke access first. A record that is gone or not the caller's is
+    reported and skipped. The other records of the selection are still deleted.
+  - Jobs are never deleted. `printing_job` gains `device_name`, `computer_name`,
+    `printer_name` and `queue_name`: the names the station and printer had when the job was
+    submitted (written by the same `INSERT`; existing jobs are filled from the current rows;
+    a delete fills any job that still lacks them). They are the read-only fields **Print
+    station**, **Computer name**, **Printer** and **Windows queue name** on Print jobs, and
+    the first two replace the record links in the default columns. `device_id`, `printer_id`
+    and `printer_row_id` keep the identifiers the deleted records had; they are no longer
+    references that must resolve, so the foreign key from `printing_job.device_id` to
+    `printing_device` is dropped.
+  - A computer enrolled again is a new station with a new identifier. A queue that a station
+    still shares is reported by its next inventory and comes back as a new printer, exposed
+    and not approved. Old jobs are not attached to either.
+  - Everything a deleted station sends afterwards (heartbeat, inventory, claim, content,
+    event, control poll, control receipt) and every management action on it is answered
+    `404 Device not found`; its token no longer authenticates (`401`). **Print again** on one
+    of its jobs is refused with the reason.
+  - New table `printing_deletion`, read-only as **Deletion history** in the Printing app: one
+    row per deleted station and per deleted printer with what it was (kind, name, computer
+    name, queue name, facility, the identifiers it had), who deleted it (`actor`), when
+    (`deleted_time`, a UTC timestamp) and what went with it (printers, queued jobs canceled,
+    jobs closed as unknown, jobs kept). It has no reference to the deleted rows.
+  - New permission **`printing_delete`** (`PrintingDeletePermission`). Both actions require
+    `printing_delete` **and** `printing_admin`; `printing_admin` alone does not delete and is
+    not offered the actions. A host grants it where it grants the others.
+  - **Remove printers**, **Remove print station** and **Revoke print station access** are
+    unchanged (same process names, `printing_admin`). Remove still archives (`removed_at`,
+    record kept); a removed record can be deleted.
+- **A grouped read is a read.** `PrintingReadPermission` let a query, a get and a count
+  through and refused everything else as a write, so an aggregate ("print jobs by format")
+  was refused for everybody, administrators included, wherever permissions are enforced. It
+  now accepts `AggregateInput` and `ExportInput` with exactly the permission a query needs
+  (`printing_operator` or `printing_admin` on stations and printers, `printing_admin` on the
+  other tables). Inserts, updates and deletes through table actions stay refused.
+- Schema step for a host that owns the schema (PostgreSQL, one transaction):
+
+  ```sql
+  ALTER TABLE printing_job ADD COLUMN IF NOT EXISTS device_name VARCHAR(1024);
+  ALTER TABLE printing_job ADD COLUMN IF NOT EXISTS computer_name VARCHAR(1024);
+  ALTER TABLE printing_job ADD COLUMN IF NOT EXISTS printer_name VARCHAR(1024);
+  ALTER TABLE printing_job ADD COLUMN IF NOT EXISTS queue_name VARCHAR(1024);
+  UPDATE printing_job j SET device_name = d.name, computer_name = d.computer_name
+    FROM printing_device d WHERE d.id = j.device_id AND j.device_name IS NULL;
+  UPDATE printing_job j SET printer_name = p.name, queue_name = p.queue_name
+    FROM printing_printer p WHERE p.id = j.printer_row_id AND j.printer_name IS NULL;
+  ALTER TABLE printing_job DROP CONSTRAINT IF EXISTS printing_job_device_id_fkey;
+  CREATE TABLE IF NOT EXISTS printing_deletion (id VARCHAR(36) PRIMARY KEY, tenant_id VARCHAR(200) NOT NULL,
+    kind VARCHAR(20) NOT NULL, record_id VARCHAR(36) NOT NULL, name VARCHAR(1024) NOT NULL,
+    computer_name VARCHAR(1024), queue_name VARCHAR(1024), facility_id VARCHAR(200), device_id VARCHAR(36),
+    actor VARCHAR(200) NOT NULL, deleted_time TIMESTAMP WITHOUT TIME ZONE NOT NULL,
+    printer_count INTEGER DEFAULT 0 NOT NULL, cancelled_job_count INTEGER DEFAULT 0 NOT NULL,
+    unknown_job_count INTEGER DEFAULT 0 NOT NULL, kept_job_count INTEGER DEFAULT 0 NOT NULL);
+  CREATE INDEX IF NOT EXISTS printing_deletion_tenant_idx ON printing_deletion(tenant_id, deleted_time, id);
+  ```
+
+  `printing_job_device_id_fkey` is the name PostgreSQL gives the inline `REFERENCES` of the
+  original `CREATE TABLE`; a schema that named it otherwise drops that name. `initialize()`
+  does all of this itself and finds the foreign key by metadata.
+- Without the step this version fails loudly: every submission is rolled back with the
+  database's missing-column error for `device_name`, and QQQ cannot read Print jobs. If only
+  the foreign key is left in place, deleting a station that has jobs is refused (409, naming
+  the step) before anything is revoked. The previous library keeps working on the new schema;
+  jobs it writes get their names when their station or printer is deleted.
+
 ## 1.1.2
 
 Runtime and publication move to the QRun-IO Gitea Maven registry; no printing contract

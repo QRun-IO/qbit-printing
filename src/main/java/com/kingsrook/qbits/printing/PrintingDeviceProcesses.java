@@ -75,15 +75,16 @@ public final class PrintingDeviceProcesses
       PAUSE("printingPauseDevices", "Pause printing", "PAUSE_DISPATCH", false, false,
          "New work will stop being dispatched. Jobs already received by Windows may still print."),
       RESUME("printingResumeDevices", "Resume printing", "RESUME_DISPATCH", false, false,
-         "Dispatch will resume for connected, authorized devices. Administrative disconnect remains unchanged."),
-      DISCONNECT("printingDisconnectDevices", "Disconnect devices", "DISCONNECT", false, false,
+         "Dispatch will resume for connected, authorized " + PrintingNames.STATIONS_LOWER + ". Administrative disconnect remains unchanged."),
+      DISCONNECT("printingDisconnectDevices", "Disconnect " + PrintingNames.STATIONS_LOWER, "DISCONNECT", false, false,
          "Normal printing traffic will stop. The outbound control channel remains available for reconnect."),
-      RECONNECT("printingReconnectDevices", "Reconnect devices", "RECONNECT", false, false,
+      RECONNECT("printingReconnectDevices", "Reconnect " + PrintingNames.STATIONS_LOWER, "RECONNECT", false, false,
          "Connected agents will be asked to resume normal traffic. An offline computer cannot be reached immediately."),
-      REVOKE("printingRevokeDevices", "Revoke device access", "REVOKE", true, false,
+      REVOKE("printingRevokeDevices", "Revoke " + PrintingNames.STATION_LOWER + " access", "REVOKE", true, false,
          "Access will be revoked permanently. The old credential cannot be restored; local re-enrollment is required."),
-      REMOVE("printingRemoveDevices", "Remove device", "REVOKE", true, false,
-         "Access will be revoked permanently and the device and its printers will be hidden from the printing views. Job history is kept. A removed device cannot be restored; a new enrollment creates a new device."),
+      REMOVE("printingRemoveDevices", "Remove " + PrintingNames.STATION_LOWER, "REVOKE", true, false,
+         "Access will be revoked permanently and the " + PrintingNames.STATION_LOWER + " and its " + PrintingNames.PRINTERS_LOWER + " will be hidden from the printing views; the records stay, marked removed. Job history is kept. A removed "
+            + PrintingNames.STATION_LOWER + " cannot be restored; a new enrollment creates a new " + PrintingNames.STATION_LOWER + ". To take the record out of the list as well, use " + PrintingDeleteProcesses.DEVICES_LABEL + "."),
       REFRESH("printingRefreshDevices", "Refresh printer inventory", "REFRESH_INVENTORY", false, false,
          "A bounded refresh request will wait for a compatible agent. Acceptance does not mean it has executed."),
       CLEAR("printingClearDeviceQueues", "Cancel queued jobs", "CLEAR_QUEUE", true, false,
@@ -182,7 +183,7 @@ public final class PrintingDeviceProcesses
       if(QContext.getQSession() == null || QContext.getQSession().getUser() == null
          || QContext.getQSession().getUser().getIdReference() == null || QContext.getQSession().getUser().getIdReference().isBlank())
       {
-         throw new QException("Sign in with an authorized QQQ user before controlling a print device");
+         throw new QException("Sign in with an authorized QQQ user before controlling a " + PrintingNames.STATION_LOWER);
       }
       return QContext.getQSession().getUser().getIdReference();
    }
@@ -202,7 +203,7 @@ public final class PrintingDeviceProcesses
       QRecord record = new GetAction().execute(get).getRecord();
       if(record == null)
       {
-         throw new QException("Choose an accessible print " + (action.job ? "job" : "device"));
+         throw new QException("Choose an accessible " + (action.job ? "print job" : PrintingNames.STATION_LOWER));
       }
       if(action.job && "QUEUED".equals(record.getValueString("status")))
       {
@@ -287,8 +288,8 @@ public final class PrintingDeviceProcesses
    public static class Load extends AbstractLoadStep implements ProcessSummaryProviderInterface
    {
       private final ProcessSummaryLine applied = new ProcessSummaryLine(Status.OK, 0, null)
-         .withSingularPastMessage("server control action was applied; device observation is shown separately")
-         .withPluralPastMessage("server control actions were applied; device observations are shown separately");
+         .withSingularPastMessage("server control action was applied; what the " + PrintingNames.STATION_LOWER + " reports is shown separately")
+         .withPluralPastMessage("server control actions were applied; what each " + PrintingNames.STATION_LOWER + " reports is shown separately");
       private final ProcessSummaryLine pending = new ProcessSummaryLine(Status.WARNING, 0, null)
          .withSingularPastMessage("agent request is pending; no remote execution is confirmed")
          .withPluralPastMessage("agent requests are pending; no remote execution is confirmed");
