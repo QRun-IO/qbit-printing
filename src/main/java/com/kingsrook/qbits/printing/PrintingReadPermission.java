@@ -26,6 +26,8 @@ import com.kingsrook.qqq.backend.core.exceptions.QPermissionDeniedException;
 import com.kingsrook.qqq.backend.core.model.actions.AbstractActionInput;
 import com.kingsrook.qqq.backend.core.model.actions.metadata.MetaDataInput;
 import com.kingsrook.qqq.backend.core.model.actions.metadata.TableMetaDataInput;
+import com.kingsrook.qqq.backend.core.model.actions.reporting.ExportInput;
+import com.kingsrook.qqq.backend.core.model.actions.tables.aggregate.AggregateInput;
 import com.kingsrook.qqq.backend.core.model.actions.tables.count.CountInput;
 import com.kingsrook.qqq.backend.core.model.actions.tables.get.GetInput;
 import com.kingsrook.qqq.backend.core.model.actions.tables.query.QueryInput;
@@ -53,11 +55,25 @@ public class PrintingReadPermission extends PrintingAdminPermission
       {
          super.checkPermissionsThrowing(input, metadata);
       }
-      if(input != null && !(input instanceof QueryInput) && !(input instanceof GetInput) && !(input instanceof CountInput)
-         && !(input instanceof MetaDataInput) && !(input instanceof TableMetaDataInput))
+      if(input != null && !isRead(input))
       {
          throw new QPermissionDeniedException("Use the printing management service to change operational state");
       }
+   }
+
+
+
+   /***************************************************************************
+    ** The inputs that only read rows or describe the table. QQQ does not tell a
+    ** custom checker whether it is being asked about a read or a write, so the
+    ** input's own type decides: a query, a get, a count, an aggregate (a grouped
+    ** read: counts and sums by a field) and an export (a query written to a file)
+    ** read; anything else is treated as a write and refused.
+    ***************************************************************************/
+   static boolean isRead(AbstractActionInput input)
+   {
+      return input instanceof QueryInput || input instanceof GetInput || input instanceof CountInput || input instanceof AggregateInput
+         || input instanceof ExportInput || input instanceof MetaDataInput || input instanceof TableMetaDataInput;
    }
 }
 

@@ -141,7 +141,7 @@ class PrintingDeviceProcessesTest
    {
       var fixture = PrintingProcessesTest.fixture();
       var process = fixture.instance().getProcess(PrintingDeviceProcesses.Action.REMOVE.process);
-      assertEquals("Remove device", process.getLabel());
+      assertEquals("Remove print station", process.getLabel());
       assertTrue(process.getStep("confirmControl") instanceof com.kingsrook.qqq.backend.core.model.metadata.processes.QFrontendStepMetaData);
       assertTrue(PrintingDeviceProcesses.Action.REMOVE.preview.contains("history is kept"));
       String job = submit(fixture.service(), fixture.device());

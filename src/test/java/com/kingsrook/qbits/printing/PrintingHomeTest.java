@@ -191,7 +191,7 @@ class PrintingHomeTest
       try
       {
          String header = JsonUtils.toJson(render(instance, "printingHomeHeader"));
-         assertTrue(header.contains("No print devices are connected"));
+         assertTrue(header.contains("No print stations are connected"));
          assertTrue(header.contains("/app/printingEnrollDevice/?returnTo=%2Fapp%2Fprinting%2F"));
          assertEquals(PrintingTables.DEVICE, instance.getProcess("printingEnrollDevice").getTableName());
          assertEquals(0, instance.getProcess("printingEnrollDevice").getMinInputRecords());

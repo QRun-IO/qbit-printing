@@ -38,6 +38,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import com.kingsrook.qqq.backend.core.logging.QLogger;
+import com.kingsrook.qqq.backend.core.model.data.QRecord;
 import com.uber.nullaway.annotations.EnsuresNonNull;
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -53,6 +54,9 @@ public class PrintingService
 {
    static final String CANCELED_BEFORE_DISPATCH = "Canceled by operator before dispatch";
    private static final QLogger LOG = QLogger.getLogger(PrintingService.class);
+   // The jobs of one printer: by its row, or by station and queue identity for a job written before printer_row_id existed. Parameters: printer row id, device id, printer_id.
+   private static final String PRINTER_JOBS = "(printer_row_id=? OR (printer_row_id IS NULL AND device_id=? AND printer_id=?))";
+   private static final String SCHEMA_STEP_MISSING = "Print jobs are still tied to their print station by a database foreign key (printing_job.device_id). Apply the schema step of this qbit-printing version, then delete again.";
    private static final String JOB_COLUMNS = "id, tenant_id, device_id, printer_id, title, format, content_hash, content_length, options_json, idempotency_key, created_at, status, message, spooler_job_id, printer_row_id";
    private final DataSource dataSource;
    private final String tenantId;
@@ -323,6 +327,14 @@ public class PrintingService
          "ALTER TABLE printing_printer ADD COLUMN IF NOT EXISTS location VARCHAR(512)",
          "UPDATE printing_device SET computer_name=name WHERE computer_name IS NULL",
          "UPDATE printing_printer SET queue_name=name WHERE queue_name IS NULL",
+         "ALTER TABLE printing_job ADD COLUMN IF NOT EXISTS device_name VARCHAR(1024)",
+         "ALTER TABLE printing_job ADD COLUMN IF NOT EXISTS computer_name VARCHAR(1024)",
+         "ALTER TABLE printing_job ADD COLUMN IF NOT EXISTS printer_name VARCHAR(1024)",
+         "ALTER TABLE printing_job ADD COLUMN IF NOT EXISTS queue_name VARCHAR(1024)",
+         "UPDATE printing_job SET device_name=(SELECT d.name FROM printing_device d WHERE d.id=printing_job.device_id), computer_name=(SELECT d.computer_name FROM printing_device d WHERE d.id=printing_job.device_id) WHERE device_name IS NULL",
+         "UPDATE printing_job SET printer_name=(SELECT p.name FROM printing_printer p WHERE p.id=printing_job.printer_row_id), queue_name=(SELECT p.queue_name FROM printing_printer p WHERE p.id=printing_job.printer_row_id) WHERE printer_name IS NULL",
+         "CREATE TABLE IF NOT EXISTS printing_deletion (id VARCHAR(36) PRIMARY KEY, tenant_id VARCHAR(200) NOT NULL, kind VARCHAR(20) NOT NULL, record_id VARCHAR(36) NOT NULL, name VARCHAR(1024) NOT NULL, computer_name VARCHAR(1024), queue_name VARCHAR(1024), facility_id VARCHAR(200), device_id VARCHAR(36), actor VARCHAR(200) NOT NULL, deleted_time TIMESTAMP NOT NULL, printer_count INTEGER DEFAULT 0 NOT NULL, cancelled_job_count INTEGER DEFAULT 0 NOT NULL, unknown_job_count INTEGER DEFAULT 0 NOT NULL, kept_job_count INTEGER DEFAULT 0 NOT NULL)",
+         "CREATE INDEX IF NOT EXISTS printing_deletion_tenant_idx ON printing_deletion(tenant_id, deleted_time, id)",
          "CREATE INDEX IF NOT EXISTS printing_job_dispatch_idx ON printing_job(tenant_id, device_id, status, created_at, id)",
          "CREATE INDEX IF NOT EXISTS printing_job_history_idx ON printing_job(tenant_id, created_at, id)",
          "CREATE INDEX IF NOT EXISTS printing_job_created_time_idx ON printing_job(tenant_id, created_time, id)",
@@ -344,6 +356,7 @@ public class PrintingService
          PrintingAdmission.initialize(connection, tenantId);
          PrintingDeviceControls.initialize(connection);
          update(connection, "ALTER TABLE printing_device ADD COLUMN IF NOT EXISTS bound_user_id VARCHAR(200)");
+         dropJobDeviceForeignKey(connection);
          widenColumn(connection, "printing_device", "name", 1024);
          widenColumn(connection, "printing_enrollment", "device_name", 1024);
          widenColumn(connection, "printing_printer", "name", 1024);
@@ -355,6 +368,62 @@ public class PrintingService
          widenColumn(connection, "printing_event", "id", 128);
          widenColumn(connection, "printing_event", "event_json", 16000);
       }
+   }
+
+
+
+   /***************************************************************************
+    ** A print job outlives the print station it was sent to: once a station can
+    ** be deleted, printing_job.device_id is the identifier the station had, not
+    ** a reference that must resolve. Drop the foreign key the first schema
+    ** created (its name is database-generated, so it is found, not assumed).
+    ***************************************************************************/
+   private static void dropJobDeviceForeignKey(Connection connection) throws SQLException
+   {
+      for(String constraint : jobDeviceForeignKeys(connection))
+      {
+         try(PreparedStatement statement = connection.prepareStatement("ALTER TABLE printing_job DROP CONSTRAINT \"" + constraint + "\""))
+         {
+            statement.execute();
+         }
+      }
+   }
+
+
+
+   /***************************************************************************
+    ** The names of the foreign keys from printing_job to printing_device in the
+    ** connection's schema; none once this version's schema step has run.
+    ***************************************************************************/
+   private static Set<String> jobDeviceForeignKeys(Connection connection) throws SQLException
+   {
+      List<String> jobTables = new ArrayList<>();
+      try(ResultSet tables = connection.getMetaData().getTables(connection.getCatalog(), connection.getSchema(), "%", new String[] {"TABLE"}))
+      {
+         while(tables.next())
+         {
+            if("printing_job".equalsIgnoreCase(tables.getString("TABLE_NAME")))
+            {
+               jobTables.add(tables.getString("TABLE_NAME"));
+            }
+         }
+      }
+      Set<String> constraints = new java.util.LinkedHashSet<>();
+      for(String jobTable : jobTables)
+      {
+         try(ResultSet keys = connection.getMetaData().getImportedKeys(connection.getCatalog(), connection.getSchema(), jobTable))
+         {
+            while(keys.next())
+            {
+               String name = keys.getString("FK_NAME");
+               if("printing_device".equalsIgnoreCase(keys.getString("PKTABLE_NAME")) && name != null && name.matches("[A-Za-z0-9_$]+"))
+               {
+                  constraints.add(name);
+               }
+            }
+         }
+      }
+      return constraints;
    }
 
 
@@ -853,7 +922,7 @@ public class PrintingService
          {
             if(!query(connection, "SELECT id FROM printing_printer WHERE device_id=? AND printer_id=?", deviceId, printerId).isEmpty())
             {
-               throw new PrintingException(409, "Printer was removed; share it from the device again before changing its approval");
+               throw new PrintingException(409, "Printer was removed; share it from its " + PrintingNames.STATION_LOWER + " again before changing its approval");
             }
             throw new PrintingException(404, "Printer not found");
          }
@@ -900,13 +969,381 @@ public class PrintingService
          JSONObject device = requireDeviceRow(connection, deviceId);
          if(!device.has("revoked_at"))
          {
-            throw new PrintingException(409, "Revoke the device's access before removing it");
+            throw new PrintingException(409, "Revoke the " + PrintingNames.STATION_LOWER + "'s access before removing it");
          }
          String now = Instant.now().toString();
          update(connection, "UPDATE printing_device SET removed_at=? WHERE tenant_id=? AND id=? AND removed_at IS NULL", now, tenantId, deviceId);
          update(connection, "UPDATE printing_printer SET removed_at=?, enabled=0, available=0 WHERE tenant_id=? AND device_id=? AND removed_at IS NULL", now, tenantId, deviceId);
       }
       realtimeBus.publish(tenantId, deviceId);
+   }
+
+
+
+   /***************************************************************************
+    ** What deleting a print station would do, without changing anything: the
+    ** printers that go with it, the queued jobs that would be canceled, the jobs
+    ** already sent to it that would be closed as outcome unknown, the jobs whose
+    ** history is kept, and "refusal" when it cannot be deleted now.
+    ***************************************************************************/
+   public JSONObject deviceDeletionPlan(String deviceId) throws SQLException
+   {
+      try(Connection connection = dataSource.getConnection())
+      {
+         return deviceDeletionPlan(connection, deviceId, false);
+      }
+   }
+
+
+
+   /***************************************************************************
+    ** What deleting one printer would do, without changing anything.
+    ***************************************************************************/
+   public JSONObject printerDeletionPlan(String printerRowId) throws SQLException
+   {
+      try(Connection connection = dataSource.getConnection())
+      {
+         return printerDeletionPlan(connection, printerRowId);
+      }
+   }
+
+
+
+   /***************************************************************************
+    ** Delete a print station and its printers for good.
+    **
+    ** 1. Refused (409) while the station is connected and has jobs it has been
+    **    sent but not reported on: their result would be lost.
+    ** 2. Its credential is revoked through the REVOKE control, exactly as Revoke
+    **    access does, so the computer is disconnected and cannot come back as
+    **    this identity. An already revoked station skips this step.
+    ** 3. In one transaction: every job of the station gets the station and
+    **    printer names it was printed under (if it does not have them yet);
+    **    queued jobs become FAILED (canceled before dispatch); jobs sent to the
+    **    station without a reported result become OUTCOME_UNKNOWN; each of those
+    **    gets a job event naming the actor; the deletion is written to
+    **    printing_deletion (one row for the station, one for each printer); the
+    **    control receipts, the printers and the station row are deleted.
+    **
+    ** Jobs are never deleted and keep device_id, printer_id and printer_row_id
+    ** as the identifiers the station and printer had. A computer enrolled again
+    ** is a new station with a new identifier. Anything that arrives later from
+    ** the deleted station (heartbeat, claim, event, control poll or receipt) is
+    ** answered "Device not found".
+    ***************************************************************************/
+   public JSONObject deleteDevice(String deviceId, String actor) throws SQLException
+   {
+      requireActor(actor);
+      JSONObject plan;
+      try(Connection connection = dataSource.getConnection())
+      {
+         plan = deviceDeletionPlan(connection, deviceId, false);
+         // Checked before anything is revoked: a station is never left revoked but undeletable.
+         if(plan.getLong("jobs") > 0 && !jobDeviceForeignKeys(connection).isEmpty())
+         {
+            throw new PrintingException(409, SCHEMA_STEP_MISSING);
+         }
+      }
+      refuseIfPlanned(plan);
+      boolean revoked = false;
+      if(plan.getBoolean("credentialLive"))
+      {
+         revokeBeforeDelete(deviceId, actor);
+         revoked = true;
+      }
+      JSONObject result;
+      try(Connection connection = dataSource.getConnection())
+      {
+         PrintingAdmission.initializeTenant(connection, tenantId);
+         connection.setAutoCommit(false);
+         try
+         {
+            PrintingAdmission.lock(connection, tenantId);
+            plan = deviceDeletionPlan(connection, deviceId, true);
+            refuseIfPlanned(plan);
+            Instant now = Instant.now();
+            String name = plan.getString("name");
+            String computer = plan.getString("computerName");
+            update(connection, "UPDATE printing_job SET device_name=COALESCE(device_name,?), computer_name=COALESCE(computer_name,?) WHERE tenant_id=? AND device_id=?", name, computer, tenantId, deviceId);
+            List<JSONObject> printers = query(connection, "SELECT id, printer_id, name, queue_name FROM printing_printer WHERE tenant_id=? AND device_id=? ORDER BY name, id", tenantId, deviceId);
+            for(JSONObject printer : printers)
+            {
+               namePrinterJobs(connection, printer, deviceId);
+            }
+            int[] closed = closeOpenJobs(connection, "device_id=?", new Object[] {deviceId}, PrintingNames.STATION_LOWER, actor, now);
+            long kept = query(connection, "SELECT COUNT(*) AS n FROM printing_job WHERE tenant_id=? AND device_id=?", tenantId, deviceId).getFirst().getLong("n");
+            for(JSONObject printer : printers)
+            {
+               recordDeletion(connection, "PRINTER", printer.getString("id"), printer.getString("name"), computer, printer.optString("queue_name", printer.getString("name")), plan.optString("facilityId", null), deviceId, actor, now, 0, 0, 0, 0);
+            }
+            recordDeletion(connection, "DEVICE", deviceId, name, computer, null, plan.optString("facilityId", null), null, actor, now, printers.size(), closed[0], closed[1], kept);
+            update(connection, "DELETE FROM printing_device_command WHERE tenant_id=? AND device_id=?", tenantId, deviceId);
+            update(connection, "DELETE FROM printing_printer WHERE tenant_id=? AND device_id=?", tenantId, deviceId);
+            // The retained-byte counter stays while stored documents of this station's jobs are still charged to it; cleanup removes it afterwards.
+            update(connection, "DELETE FROM printing_resource_usage WHERE tenant_id=? AND device_id=? AND retained_bytes=0", tenantId, deviceId);
+            update(connection, "DELETE FROM printing_device WHERE tenant_id=? AND id=?", tenantId, deviceId);
+            connection.commit();
+            result = new JSONObject().put("deleted", true).put("deviceId", deviceId).put("name", name).put("printers", printers.size())
+               .put("cancelledJobs", closed[0]).put("unknownJobs", closed[1]).put("keptJobs", kept).put("credentialRevoked", revoked);
+         }
+         catch(Exception exception)
+         {
+            connection.rollback();
+            refuseIfSchemaStepMissing(exception);
+            throw exception;
+         }
+      }
+      LOG.info("A print station was deleted", logPair("tenantId", tenantId), logPair("deviceId", deviceId), logPair("actor", actor), logPair("printers", result.getInt("printers")),
+         logPair("cancelledJobs", result.getInt("cancelledJobs")), logPair("unknownJobs", result.getInt("unknownJobs")));
+      realtimeBus.publish(tenantId, deviceId);
+      return result;
+   }
+
+
+
+   /***************************************************************************
+    ** Delete one printer for good, leaving its print station in service.
+    **
+    ** Refused (409) while its station is connected and has jobs for this printer
+    ** that it has been sent but not reported on. Otherwise, in one transaction:
+    ** the printer's jobs get the printer and station names they were printed
+    ** under (if missing); its queued jobs become FAILED (canceled before
+    ** dispatch); jobs sent without a reported result become OUTCOME_UNKNOWN;
+    ** the deletion is written to printing_deletion; the printer row is deleted.
+    **
+    ** A queue the station still shares is reported again by its next inventory
+    ** and comes back as a new printer, exposed and not approved.
+    ***************************************************************************/
+   public JSONObject deletePrinter(String printerRowId, String actor) throws SQLException
+   {
+      requireActor(actor);
+      JSONObject result;
+      String deviceId;
+      try(Connection connection = dataSource.getConnection())
+      {
+         PrintingAdmission.initializeTenant(connection, tenantId);
+         connection.setAutoCommit(false);
+         try
+         {
+            PrintingAdmission.lock(connection, tenantId);
+            deviceId = printerDeletionPlan(connection, printerRowId).getString("deviceId");
+            query(connection, "SELECT id FROM printing_device WHERE tenant_id=? AND id=? FOR UPDATE", tenantId, deviceId);
+            JSONObject plan = printerDeletionPlan(connection, printerRowId);
+            refuseIfPlanned(plan);
+            Instant now = Instant.now();
+            JSONObject printer = new JSONObject().put("id", printerRowId).put("printer_id", plan.getString("printerKey")).put("name", plan.getString("name")).put("queue_name", plan.getString("queueName"));
+            update(connection, "UPDATE printing_job SET device_name=COALESCE(device_name,?), computer_name=COALESCE(computer_name,?) WHERE tenant_id=? AND " + PRINTER_JOBS, plan.getString("stationName"), plan.getString("computerName"), tenantId, printerRowId, deviceId, plan.getString("printerKey"));
+            namePrinterJobs(connection, printer, deviceId);
+            int[] closed = closeOpenJobs(connection, PRINTER_JOBS, new Object[] {printerRowId, deviceId, plan.getString("printerKey")}, PrintingNames.PRINTER_LOWER, actor, now);
+            long kept = query(connection, "SELECT COUNT(*) AS n FROM printing_job WHERE tenant_id=? AND " + PRINTER_JOBS, tenantId, printerRowId, deviceId, plan.getString("printerKey")).getFirst().getLong("n");
+            recordDeletion(connection, "PRINTER", printerRowId, plan.getString("name"), plan.getString("computerName"), plan.getString("queueName"), plan.optString("facilityId", null), deviceId, actor, now, 0, closed[0], closed[1], kept);
+            update(connection, "DELETE FROM printing_printer WHERE tenant_id=? AND id=?", tenantId, printerRowId);
+            connection.commit();
+            result = new JSONObject().put("deleted", true).put("printerId", printerRowId).put("deviceId", deviceId).put("name", plan.getString("name"))
+               .put("cancelledJobs", closed[0]).put("unknownJobs", closed[1]).put("keptJobs", kept);
+         }
+         catch(Exception exception)
+         {
+            connection.rollback();
+            throw exception;
+         }
+      }
+      LOG.info("A printer was deleted", logPair("tenantId", tenantId), logPair("printerRowId", printerRowId), logPair("deviceId", deviceId), logPair("actor", actor),
+         logPair("cancelledJobs", result.getInt("cancelledJobs")), logPair("unknownJobs", result.getInt("unknownJobs")));
+      realtimeBus.publish(tenantId, deviceId);
+      return result;
+   }
+
+
+
+   /***************************************************************************
+    ** Revoke exactly as the Revoke access action does (credential rotated,
+    ** disconnected, pending commands closed, connection woken). Kept as its own
+    ** step so that anything a host hangs on revocation also runs before delete.
+    ***************************************************************************/
+   private void revokeBeforeDelete(String deviceId, String actor) throws SQLException
+   {
+      deviceAction(deviceId, new JSONObject().put("requestId", "delete-" + UUID.randomUUID()).put("issuedAt", Instant.now().toString()).put("action", "REVOKE"), actor);
+   }
+
+
+
+   /***************************************************************************
+    ** Read (and with lock, hold) one station and count what a delete touches.
+    ***************************************************************************/
+   private JSONObject deviceDeletionPlan(Connection connection, String deviceId, boolean lock) throws SQLException
+   {
+      List<JSONObject> rows = query(connection, "SELECT * FROM printing_device WHERE tenant_id=? AND id=?" + (lock ? " FOR UPDATE" : ""), tenantId, deviceId);
+      if(rows.isEmpty())
+      {
+         throw new PrintingException(404, "Device not found");
+      }
+      JSONObject device = rows.getFirst();
+      String name = device.getString("name");
+      long inProgress = jobCount(connection, "device_id=? AND status IN ('CLAIMED','RECEIVED','SUBMITTING')", deviceId);
+      JSONObject plan = new JSONObject().put("deviceId", deviceId).put("name", name).put("computerName", device.optString("computer_name", name)).put("facilityId", device.getString("facility_id"))
+         .put("printers", query(connection, "SELECT COUNT(*) AS n FROM printing_printer WHERE tenant_id=? AND device_id=?", tenantId, deviceId).getFirst().getLong("n"))
+         .put("queuedJobs", jobCount(connection, "device_id=? AND status='QUEUED'", deviceId)).put("jobsInProgress", inProgress).put("jobs", jobCount(connection, "device_id=?", deviceId))
+         .put("credentialLive", device.getInt("enabled") == 1 && !device.has("revoked_at"));
+      if(inProgress > 0 && reporting(device, Instant.now()))
+      {
+         plan.put("refusal", PrintingNames.STATION + " " + name + " is connected and is printing " + inProgress + (inProgress == 1 ? " job" : " jobs")
+            + " right now. Wait until " + (inProgress == 1 ? "it finishes" : "they finish") + ", or use Disconnect or Revoke access first (the result is then recorded as unknown), and delete it again.");
+      }
+      return plan;
+   }
+
+
+
+   /***************************************************************************
+    ** Read one printer with its station and count what a delete touches.
+    ***************************************************************************/
+   private JSONObject printerDeletionPlan(Connection connection, String printerRowId) throws SQLException
+   {
+      List<JSONObject> rows = query(connection, "SELECT id, device_id, printer_id, name, queue_name FROM printing_printer WHERE tenant_id=? AND id=?", tenantId, printerRowId);
+      if(rows.isEmpty())
+      {
+         throw new PrintingException(404, "Printer not found");
+      }
+      JSONObject printer = rows.getFirst();
+      String deviceId = printer.getString("device_id");
+      String key = printer.getString("printer_id");
+      String name = printer.getString("name");
+      JSONObject device = query(connection, "SELECT * FROM printing_device WHERE tenant_id=? AND id=?", tenantId, deviceId).getFirst();
+      long inProgress = jobCount(connection, PRINTER_JOBS + " AND status IN ('CLAIMED','RECEIVED','SUBMITTING')", printerRowId, deviceId, key);
+      JSONObject plan = new JSONObject().put("printerId", printerRowId).put("deviceId", deviceId).put("printerKey", key).put("name", name).put("queueName", printer.optString("queue_name", name))
+         .put("stationName", device.getString("name")).put("computerName", device.optString("computer_name", device.getString("name"))).put("facilityId", device.getString("facility_id"))
+         .put("queuedJobs", jobCount(connection, PRINTER_JOBS + " AND status='QUEUED'", printerRowId, deviceId, key)).put("jobsInProgress", inProgress)
+         .put("jobs", jobCount(connection, PRINTER_JOBS, printerRowId, deviceId, key));
+      if(inProgress > 0 && reporting(device, Instant.now()))
+      {
+         plan.put("refusal", PrintingNames.PRINTER + " " + name + " is printing " + inProgress + (inProgress == 1 ? " job" : " jobs") + " right now on " + PrintingNames.STATION_LOWER + " " + device.getString("name")
+            + ". Wait until " + (inProgress == 1 ? "it finishes" : "they finish") + ", or disconnect the " + PrintingNames.STATION_LOWER + " first (the result is then recorded as unknown), and delete it again.");
+      }
+      return plan;
+   }
+
+
+
+   /***************************************************************************
+    ** Count this tenant's jobs matching a fixed predicate.
+    ***************************************************************************/
+   private long jobCount(Connection connection, String predicate, Object... values) throws SQLException
+   {
+      Object[] scoped = new Object[values.length + 1];
+      scoped[0] = tenantId;
+      System.arraycopy(values, 0, scoped, 1, values.length);
+      return query(connection, "SELECT COUNT(*) AS n FROM printing_job WHERE tenant_id=? AND " + predicate, scoped).getFirst().getLong("n");
+   }
+
+
+
+   /***************************************************************************
+    ** Can this station still report the result of a job it holds? Only one that
+    ** holds a live credential and shows as ONLINE or PAUSED in the Status column
+    ** (seen in the last 90 seconds and not disconnected by an administrator).
+    ***************************************************************************/
+   private static boolean reporting(JSONObject device, Instant now)
+   {
+      if(device.getInt("enabled") != 1 || device.has("revoked_at"))
+      {
+         return false;
+      }
+      QRecord record = new QRecord().withValue("enabled", device.getInt("enabled")).withValue("connection_state", device.optString("connection_state", "CONNECTED"))
+         .withValue("last_seen_at", device.optString("last_seen_at", null)).withValue("control_last_poll_at", device.optString("control_last_poll_at", null))
+         .withValue("dispatch_paused", device.optInt("dispatch_paused", 0));
+      return Set.of("ONLINE", "PAUSED").contains(PrintingDeviceStatus.presence(record, now));
+   }
+
+
+
+   /***************************************************************************
+    ** A plan that names a refusal is not carried out.
+    ***************************************************************************/
+   private static void refuseIfPlanned(JSONObject plan)
+   {
+      if(plan.has("refusal"))
+      {
+         throw new PrintingException(409, plan.getString("refusal"));
+      }
+   }
+
+
+
+   /***************************************************************************
+    ** A deletion is always attributed to a real, bounded actor.
+    ***************************************************************************/
+   private static void requireActor(@Nullable String actor)
+   {
+      if(actor == null || actor.isBlank() || actor.length() > 200)
+      {
+         throw new PrintingException(400, "A bounded authenticated actor is required");
+      }
+   }
+
+
+
+   /***************************************************************************
+    ** Give the printer's jobs the printer and queue names, where they have none.
+    ***************************************************************************/
+   private void namePrinterJobs(Connection connection, JSONObject printer, String deviceId) throws SQLException
+   {
+      String name = printer.getString("name");
+      update(connection, "UPDATE printing_job SET printer_name=COALESCE(printer_name,?), queue_name=COALESCE(queue_name,?) WHERE tenant_id=? AND " + PRINTER_JOBS,
+         name, printer.optString("queue_name", name), tenantId, printer.getString("id"), deviceId, printer.getString("printer_id"));
+   }
+
+
+
+   /***************************************************************************
+    ** Close work that can no longer complete: a queued job is canceled (FAILED),
+    ** a job that was sent without a reported result becomes OUTCOME_UNKNOWN.
+    ** Each gets a job event naming the actor. Returns {canceled, unknown}.
+    ***************************************************************************/
+   private int[] closeOpenJobs(Connection connection, String predicate, Object[] values, String what, String actor, Instant now) throws SQLException
+   {
+      Object[] scoped = new Object[values.length + 1];
+      scoped[0] = tenantId;
+      System.arraycopy(values, 0, scoped, 1, values.length);
+      int[] closed = new int[2];
+      for(JSONObject job : query(connection, "SELECT id, status FROM printing_job WHERE tenant_id=? AND " + predicate + " AND status IN ('QUEUED','CLAIMED','RECEIVED','SUBMITTING') ORDER BY created_at, id FOR UPDATE", scoped))
+      {
+         boolean queued = "QUEUED".equals(job.getString("status"));
+         String status = queued ? "FAILED" : "OUTCOME_UNKNOWN";
+         String message = queued ? "Canceled before dispatch: its " + what + " was deleted" : "Its " + what + " was deleted before a result was reported; check the printer for output before printing again";
+         JSONObject event = new JSONObject().put("type", "DELETED").put("origin", "SERVER_DELETION").put("status", status).put("actor", actor).put("message", message);
+         update(connection, "INSERT INTO printing_event (id, job_id, status, event_json, created_at, event_origin) VALUES (?, ?, ?, ?, ?, 'SERVER_DELETION')", UUID.randomUUID().toString(), job.getString("id"), status, event.toString(), now.toString());
+         update(connection, "UPDATE printing_job SET status=?, message=? WHERE id=?", status, message, job.getString("id"));
+         closed[queued ? 0 : 1]++;
+      }
+      return closed;
+   }
+
+
+
+   /***************************************************************************
+    ** The permanent record of a deletion: who deleted what, when, and what went
+    ** with it. It has no reference to the deleted rows, only what they were.
+    ***************************************************************************/
+   private void recordDeletion(Connection connection, String kind, String recordId, String name, @Nullable String computer, @Nullable String queue, @Nullable String facility, @Nullable String deviceId,
+      String actor, Instant now, int printers, int cancelled, int unknown, long kept) throws SQLException
+   {
+      update(connection, "INSERT INTO printing_deletion (id, tenant_id, kind, record_id, name, computer_name, queue_name, facility_id, device_id, actor, deleted_time, printer_count, cancelled_job_count, unknown_job_count, kept_job_count) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         UUID.randomUUID().toString(), tenantId, kind, recordId, name, computer, queue, facility, deviceId, actor, java.time.LocalDateTime.ofInstant(now, java.time.ZoneOffset.UTC), printers, cancelled, unknown, kept);
+   }
+
+
+
+   /***************************************************************************
+    ** A host that owns its schema and has not applied this version's step still
+    ** has the job-to-station foreign key: say so instead of a constraint error.
+    ***************************************************************************/
+   private static void refuseIfSchemaStepMissing(Exception exception)
+   {
+      if(exception instanceof SQLException sql && "23503".equals(sql.getSQLState()))
+      {
+         throw new PrintingException(409, SCHEMA_STEP_MISSING);
+      }
    }
 
 
@@ -1228,7 +1665,10 @@ public class PrintingService
             checkSubmission(guard);
             // One instant, two columns: created_at is the ISO-8601 text the queue SQL and protocol compare; created_time is the UTC timestamp QQQ filters as a date-time.
             Instant createdAt = Instant.now();
-            update(connection, "INSERT INTO printing_job (id, tenant_id, device_id, printer_id, title, format, content_hash, content_base64, content_length, options_json, idempotency_key, created_at, created_time, status, printer_row_id, content_storage_table, content_reference, content_binding) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'QUEUED', ?, ?, ?, ?)", id, tenantId, deviceId, printerId, title, format, digest, storageTableName == null ? Base64.getEncoder().encodeToString(content) : null, content.length, options.toString(), key, createdAt.toString(), java.time.LocalDateTime.ofInstant(createdAt, java.time.ZoneOffset.UTC), printers.getFirst().getString("id"), storageTableName, storageTableName == null ? null : reference, storageTableName == null ? null : binding);
+            // The names the station and printer have now are stored on the job, so its history reads the same after either is renamed or deleted.
+            JSONObject station = query(connection, "SELECT name, computer_name FROM printing_device WHERE tenant_id=? AND id=?", tenantId, deviceId).getFirst();
+            update(connection, "INSERT INTO printing_job (id, tenant_id, device_id, printer_id, title, format, content_hash, content_base64, content_length, options_json, idempotency_key, created_at, created_time, status, printer_row_id, content_storage_table, content_reference, content_binding, device_name, computer_name, printer_name, queue_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'QUEUED', ?, ?, ?, ?, ?, ?, ?, ?)", id, tenantId, deviceId, printerId, title, format, digest, storageTableName == null ? Base64.getEncoder().encodeToString(content) : null, content.length, options.toString(), key, createdAt.toString(), java.time.LocalDateTime.ofInstant(createdAt, java.time.ZoneOffset.UTC), printers.getFirst().getString("id"), storageTableName, storageTableName == null ? null : reference, storageTableName == null ? null : binding,
+               station.getString("name"), station.optString("computer_name", station.getString("name")), printers.getFirst().getString("name"), printers.getFirst().optString("queue_name", printers.getFirst().getString("name")));
             if(bound != null)
             {
                String eventId = UUID.randomUUID().toString();
@@ -2219,6 +2659,8 @@ public class PrintingService
          update(connection, "DELETE FROM printing_resource_usage WHERE tenant_id=? AND device_id=?", tenantId, row.getString("id"));
          devices += update(connection, "DELETE FROM printing_device WHERE tenant_id=? AND id=?", tenantId, row.getString("id"));
       }
+      // A deleted station's retained-byte counter stays until its last stored document is purged; then nothing refers to it.
+      update(connection, "DELETE FROM printing_resource_usage WHERE tenant_id=? AND device_id<>'' AND retained_bytes=0 AND NOT EXISTS (SELECT 1 FROM printing_device d WHERE d.id=printing_resource_usage.device_id)", tenantId);
       if(printers > 0 || devices > 0)
       {
          LOG.info("Purged removed printing rows that no job references", logPair("tenantId", tenantId), logPair("printers", printers), logPair("devices", devices));

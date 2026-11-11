@@ -189,7 +189,7 @@ public final class PrintingRecordProcesses
       if(!Integer.valueOf(1).equals(printer.getValueInteger("enabled")) || !Integer.valueOf(1).equals(printer.getValueInteger("available"))
          || printer.getValueString("formats") == null || !new org.json.JSONArray(printer.getValueString("formats")).toList().contains("PDF"))
       {
-         throw new QException("Printer " + printer.getValueString("name") + " must be exposed by its device, approved, and support PDF");
+         throw new QException("Printer " + printer.getValueString("name") + " must be exposed by its " + PrintingNames.STATION_LOWER + ", approved, and support PDF");
       }
       return printer;
    }
