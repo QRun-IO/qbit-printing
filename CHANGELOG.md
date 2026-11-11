@@ -169,9 +169,11 @@ No wire, contract or schema change; the schema step above is the same.
   text RC.3 changed ("Revoke the print station's access before removing it") is raised only
   by `removeDevice`, which no HTTP or agent route calls, and stays.
 - `initialize()` fills `device_name` / `printer_name` only on jobs whose station or printer
-  still exists. Jobs of a deleted station or printer that have no name were rewritten with
-  the same nulls on every start. They are still read on every start; there is no index on
-  the name columns.
+  still exists. Before, jobs of a deleted station or printer that have no name were rewritten on
+  every start, and where such a job had a queue name but no printer name the queue name was
+  set to null. They are still read on every start; there is no index on the name columns.
+- Deleting a station or a printer writes the names only onto its jobs that lack one, so a
+  long job history is not rewritten while the tenant's admission lock is held.
 - Tests added for: the claim that lands just before the delete locks (station and printer)
   and the claim in flight that the delete waits for; a printer refused while it prints on a
   connected station; an already revoked station; a failed transaction rolled back and
