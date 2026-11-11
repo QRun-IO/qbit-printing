@@ -1,5 +1,43 @@
 # Changelog
 
+## Unreleased (1.2.0)
+
+Print jobs have a real creation date-time. No wire or contract change (extension 2.4.0, wire
+v1, subprotocol unchanged); connectors need no update. **Schema change: a host that owns the
+printing schema must add one column before deploying this version** (below).
+
+- `printing_job.created_at` is ISO-8601 text and its QQQ field is a string, so QQQ could not
+  apply a relative date filter ("created in the last day"), a date sort or a date bucket to
+  print jobs. The table gains `created_time`, a `TIMESTAMP` without time zone holding UTC
+  (the QQQ date-time convention), written by the same `INSERT` from the same instant as
+  `created_at`. It is the read-only QQQ field **Created** (`created_time`, `DATE_TIME`) and
+  replaces the text field in the Print jobs default columns and Summary section.
+- `created_at` is unchanged: the queue order, history cursors, admission seeding, the Printing
+  home and the `createdAt` value of the job API still read it. Its QQQ field stays in Details,
+  relabelled **Created at (ISO text)**.
+- `initialize()` adds the column (`ADD COLUMN IF NOT EXISTS`), backfills every existing row
+  from `created_at` on each start (so a row written by an older node during a rolling restart
+  is repaired) and creates `printing_job_created_time_idx (tenant_id, created_time, id)`.
+- A host that owns the schema (it never calls `initialize()`) appends the equivalent to its
+  own migrations. For PostgreSQL, in one transaction:
+
+  ```sql
+  ALTER TABLE printing_job ADD COLUMN IF NOT EXISTS created_time TIMESTAMP WITHOUT TIME ZONE;
+  UPDATE printing_job SET created_time = (created_at::timestamptz AT TIME ZONE 'UTC') WHERE created_time IS NULL;
+  ALTER TABLE printing_job ALTER COLUMN created_time SET DEFAULT (now() AT TIME ZONE 'UTC');
+  ALTER TABLE printing_job ALTER COLUMN created_time SET NOT NULL;
+  CREATE INDEX IF NOT EXISTS printing_job_created_time_idx ON printing_job(tenant_id, created_time, id);
+  ```
+
+  The default and `NOT NULL` are optional hardening for a rolling deployment: a node still on
+  an older library omits the column, and the default gives its rows the database clock in UTC
+  instead of a null that date filters would skip. The library itself needs only the nullable
+  column and always writes it.
+- On a schema without the column this version fails loudly and stores nothing: every
+  submission is rolled back with the database's missing-column error for `created_time`, and
+  QQQ cannot read the Print jobs table. Apply the schema step first; the previous library
+  keeps working on the new schema.
+
 ## 1.1.2
 
 Runtime and publication move to the QRun-IO Gitea Maven registry; no printing contract
