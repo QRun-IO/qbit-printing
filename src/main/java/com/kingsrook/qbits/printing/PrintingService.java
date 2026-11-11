@@ -331,8 +331,8 @@ public class PrintingService
          "ALTER TABLE printing_job ADD COLUMN IF NOT EXISTS computer_name VARCHAR(1024)",
          "ALTER TABLE printing_job ADD COLUMN IF NOT EXISTS printer_name VARCHAR(1024)",
          "ALTER TABLE printing_job ADD COLUMN IF NOT EXISTS queue_name VARCHAR(1024)",
-         "UPDATE printing_job SET device_name=(SELECT d.name FROM printing_device d WHERE d.id=printing_job.device_id), computer_name=(SELECT d.computer_name FROM printing_device d WHERE d.id=printing_job.device_id) WHERE device_name IS NULL",
-         "UPDATE printing_job SET printer_name=(SELECT p.name FROM printing_printer p WHERE p.id=printing_job.printer_row_id), queue_name=(SELECT p.queue_name FROM printing_printer p WHERE p.id=printing_job.printer_row_id) WHERE printer_name IS NULL",
+         "UPDATE printing_job SET device_name=(SELECT d.name FROM printing_device d WHERE d.id=printing_job.device_id), computer_name=(SELECT d.computer_name FROM printing_device d WHERE d.id=printing_job.device_id) WHERE device_name IS NULL AND EXISTS (SELECT 1 FROM printing_device d WHERE d.id=printing_job.device_id)",
+         "UPDATE printing_job SET printer_name=(SELECT p.name FROM printing_printer p WHERE p.id=printing_job.printer_row_id), queue_name=(SELECT p.queue_name FROM printing_printer p WHERE p.id=printing_job.printer_row_id) WHERE printer_name IS NULL AND EXISTS (SELECT 1 FROM printing_printer p WHERE p.id=printing_job.printer_row_id)",
          "CREATE TABLE IF NOT EXISTS printing_deletion (id VARCHAR(36) PRIMARY KEY, tenant_id VARCHAR(200) NOT NULL, kind VARCHAR(20) NOT NULL, record_id VARCHAR(36) NOT NULL, name VARCHAR(1024) NOT NULL, computer_name VARCHAR(1024), queue_name VARCHAR(1024), facility_id VARCHAR(200), device_id VARCHAR(36), actor VARCHAR(200) NOT NULL, deleted_time TIMESTAMP NOT NULL, printer_count INTEGER DEFAULT 0 NOT NULL, cancelled_job_count INTEGER DEFAULT 0 NOT NULL, unknown_job_count INTEGER DEFAULT 0 NOT NULL, kept_job_count INTEGER DEFAULT 0 NOT NULL)",
          "CREATE INDEX IF NOT EXISTS printing_deletion_tenant_idx ON printing_deletion(tenant_id, deleted_time, id)",
          "CREATE INDEX IF NOT EXISTS printing_job_dispatch_idx ON printing_job(tenant_id, device_id, status, created_at, id)",
@@ -922,7 +922,8 @@ public class PrintingService
          {
             if(!query(connection, "SELECT id FROM printing_printer WHERE device_id=? AND printer_id=?", deviceId, printerId).isEmpty())
             {
-               throw new PrintingException(409, "Printer was removed; share it from its " + PrintingNames.STATION_LOWER + " again before changing its approval");
+               // The HTTP printer approval route returns this text; an existing client reads it as it always was.
+               throw new PrintingException(409, "Printer was removed; share it from the device again before changing its approval");
             }
             throw new PrintingException(404, "Printer not found");
          }
@@ -1012,18 +1013,25 @@ public class PrintingService
    /***************************************************************************
     ** Delete a print station and its printers for good.
     **
+    ** All of it is one transaction that takes the tenant admission lock and then
+    ** the station's row lock, the lock a claim, a job event and a heartbeat take
+    ** before they change anything. Nothing the station does can therefore land
+    ** between the decision and the delete, and a delete that is refused or fails
+    ** changes nothing: the station is not left revoked.
+    **
     ** 1. Refused (409) while the station is connected and has jobs it has been
-    **    sent but not reported on: their result would be lost.
+    **    sent but not reported on: their result would be lost. This is decided
+    **    under the locks, before anything is revoked.
     ** 2. Its credential is revoked through the REVOKE control, exactly as Revoke
     **    access does, so the computer is disconnected and cannot come back as
     **    this identity. An already revoked station skips this step.
-    ** 3. In one transaction: every job of the station gets the station and
-    **    printer names it was printed under (if it does not have them yet);
-    **    queued jobs become FAILED (canceled before dispatch); jobs sent to the
-    **    station without a reported result become OUTCOME_UNKNOWN; each of those
-    **    gets a job event naming the actor; the deletion is written to
-    **    printing_deletion (one row for the station, one for each printer); the
-    **    control receipts, the printers and the station row are deleted.
+    ** 3. Every job of the station gets the station and printer names it was
+    **    printed under (if it does not have them yet); queued jobs become FAILED
+    **    (canceled before dispatch); jobs sent to the station without a reported
+    **    result become OUTCOME_UNKNOWN; each of those gets a job event naming the
+    **    actor; the deletion is written to printing_deletion (one row for the
+    **    station, one for each printer); the control receipts, the printers and
+    **    the station row are deleted.
     **
     ** Jobs are never deleted and keep device_id, printer_id and printer_row_id
     ** as the identifiers the station and printer had. A computer enrolled again
@@ -1034,33 +1042,28 @@ public class PrintingService
    public JSONObject deleteDevice(String deviceId, String actor) throws SQLException
    {
       requireActor(actor);
-      JSONObject plan;
-      try(Connection connection = dataSource.getConnection())
-      {
-         plan = deviceDeletionPlan(connection, deviceId, false);
-         // Checked before anything is revoked: a station is never left revoked but undeletable.
-         if(plan.getLong("jobs") > 0 && !jobDeviceForeignKeys(connection).isEmpty())
-         {
-            throw new PrintingException(409, SCHEMA_STEP_MISSING);
-         }
-      }
-      refuseIfPlanned(plan);
-      boolean revoked = false;
-      if(plan.getBoolean("credentialLive"))
-      {
-         revokeBeforeDelete(deviceId, actor);
-         revoked = true;
-      }
       JSONObject result;
       try(Connection connection = dataSource.getConnection())
       {
+         // Schema metadata only, read before any lock is held.
+         boolean jobsReferenceStation = !jobDeviceForeignKeys(connection).isEmpty();
          PrintingAdmission.initializeTenant(connection, tenantId);
          connection.setAutoCommit(false);
          try
          {
             PrintingAdmission.lock(connection, tenantId);
-            plan = deviceDeletionPlan(connection, deviceId, true);
+            JSONObject plan = deviceDeletionPlan(connection, deviceId, true);
+            if(jobsReferenceStation && plan.getLong("jobs") > 0)
+            {
+               throw new PrintingException(409, SCHEMA_STEP_MISSING);
+            }
+            // The station row is locked: a claim or a job event waits for this transaction, so what is decided here still holds when the station is revoked and deleted below.
             refuseIfPlanned(plan);
+            boolean revoked = plan.getBoolean("credentialLive");
+            if(revoked)
+            {
+               revokeBeforeDelete(connection, deviceId, actor);
+            }
             Instant now = Instant.now();
             String name = plan.getString("name");
             String computer = plan.getString("computerName");
@@ -1157,13 +1160,15 @@ public class PrintingService
 
 
    /***************************************************************************
-    ** Revoke exactly as the Revoke access action does (credential rotated,
-    ** disconnected, pending commands closed, connection woken). Kept as its own
-    ** step so that anything a host hangs on revocation also runs before delete.
+    ** Revoke with the control the Revoke access action uses (credential rotated,
+    ** disconnected, pending commands closed), inside the delete's transaction
+    ** and under its station row lock: a delete that then fails rolls the
+    ** revocation back with everything else. The connection is woken once, after
+    ** the delete commits.
     ***************************************************************************/
-   private void revokeBeforeDelete(String deviceId, String actor) throws SQLException
+   private void revokeBeforeDelete(Connection connection, String deviceId, String actor) throws SQLException
    {
-      deviceAction(deviceId, new JSONObject().put("requestId", "delete-" + UUID.randomUUID()).put("issuedAt", Instant.now().toString()).put("action", "REVOKE"), actor);
+      new PrintingDeviceControls(dataSource, tenantId).action(connection, deviceId, new JSONObject().put("requestId", "delete-" + UUID.randomUUID()).put("issuedAt", Instant.now().toString()).put("action", "REVOKE"), actor);
    }
 
 

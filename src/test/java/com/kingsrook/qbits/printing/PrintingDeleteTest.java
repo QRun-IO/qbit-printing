@@ -21,6 +21,10 @@
 package com.kingsrook.qbits.printing;
 
 
+import javax.sql.DataSource;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.time.Instant;
@@ -29,6 +33,12 @@ import java.util.Base64;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import com.kingsrook.qqq.backend.core.actions.tables.AggregateAction;
 import com.kingsrook.qqq.backend.core.actions.tables.GetAction;
 import com.kingsrook.qqq.backend.core.actions.tables.QueryAction;
@@ -56,12 +66,15 @@ import com.kingsrook.qqq.backend.core.model.actions.tables.update.UpdateInput;
 import com.kingsrook.qqq.backend.core.model.data.QRecord;
 import com.kingsrook.qqq.backend.core.model.metadata.fields.QFieldType;
 import com.kingsrook.qqq.backend.core.model.metadata.processes.QFrontendStepMetaData;
+import com.kingsrook.qqq.backend.core.model.session.QSession;
+import com.kingsrook.qqq.backend.core.model.session.QUser;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -481,6 +494,489 @@ class PrintingDeleteTest
       assertThrows(QPermissionDeniedException.class, () -> new AggregateAction().execute(enforced(new AggregateInput(PrintingTables.PRINTER).withAggregate(count).withGroupBy(new GroupBy(QFieldType.STRING, "status")))));
       assertEquals("Printing operator permission is required", assertThrows(QPermissionDeniedException.class, () -> checker.checkPermissionsThrowing(new AggregateInput(PrintingTables.PRINTER), printers)).getMessage());
       assertThrows(QPermissionDeniedException.class, () -> checker.checkPermissionsThrowing(new ExportInput(), jobs));
+   }
+
+
+
+   /***************************************************************************
+    ** A grouped read of print jobs counts the caller's tenant only, whichever
+    ** tenant asks, although every tenant's jobs are in the same table.
+    ***************************************************************************/
+   @Test
+   void aggregateOverPrintJobsCountsOnlyTheCallersTenant() throws Exception
+   {
+      var fixture = PrintingProcessesTest.fixture();
+      submit(fixture.service(), fixture.device());
+      submit(fixture.service(), fixture.device());
+      submit(fixture.service(), fixture.otherDevice());
+      PrintingService otherTenant = new PrintingService(source(fixture), "tenant-b");
+      for(int i = 0; i < 4; i++)
+      {
+         submit(otherTenant, fixture.foreignDevice());
+      }
+      assertEquals(7, count(fixture, "SELECT COUNT(*) FROM printing_job"));
+
+      Aggregate count = new Aggregate("id", AggregateOperator.COUNT);
+      GroupBy station = new GroupBy(QFieldType.STRING, "device_id");
+      List<AggregateResult> all = new AggregateAction().execute(enforced(new AggregateInput(PrintingTables.JOB).withAggregate(count))).getResults();
+      assertEquals(1, all.size());
+      assertEquals("3", String.valueOf(all.getFirst().getAggregateValue(count)));
+      List<AggregateResult> byStation = new AggregateAction().execute(enforced(new AggregateInput(PrintingTables.JOB).withAggregate(count).withGroupBy(station))).getResults();
+      assertEquals(Set.of(fixture.device() + "=2", fixture.otherDevice() + "=1"), new java.util.HashSet<>(byStation.stream().map(row -> row.getGroupByValue(station) + "=" + row.getAggregateValue(count)).toList()));
+
+      QContext.init(fixture.instance(), new QSession().withUser(new QUser().withIdReference("other-operator")).withPermissions("printing_admin").withSecurityKeyValue("printing_tenant", "tenant-b"));
+      List<AggregateResult> foreign = new AggregateAction().execute(enforced(new AggregateInput(PrintingTables.JOB).withAggregate(count).withGroupBy(station))).getResults();
+      assertEquals(List.of(fixture.foreignDevice() + "=4"), foreign.stream().map(row -> row.getGroupByValue(station) + "=" + row.getAggregateValue(count)).toList());
+   }
+
+
+
+   /***************************************************************************
+    ** The window the first version left open: the station is idle when the
+    ** delete starts, and claims a job after everything the delete reads without
+    ** a lock and before its first lock. The refusal is decided under the lock,
+    ** so the delete is refused and neither the job nor the station changes.
+    ***************************************************************************/
+   @Test
+   void stationThatClaimsAJobBeforeTheDeleteLocksIsRefusedAndKeepsItsJob() throws Exception
+   {
+      var fixture = PrintingProcessesTest.fixture();
+      PrintingService service = fixture.service();
+      service.heartbeat(fixture.device(), new JSONObject().put("agentVersion", "test"));
+      String job = submit(service, fixture.device());
+      assertFalse(service.deviceDeletionPlan(fixture.device()).has("refusal"));
+
+      PrintingService deleting = beforeFirstLock(fixture, () -> assertFalse(service.claim(fixture.device()).isNull("job")));
+      PrintingException refused = assertThrows(PrintingException.class, () -> deleting.deleteDevice(fixture.device(), "operator"));
+      assertEquals(409, refused.getStatus());
+      assertTrue(String.valueOf(refused.getMessage()).startsWith("Print station Packing station is connected and is printing 1 job right now"), refused.getMessage());
+      assertUntouched(fixture, fixture.device(), job, "CLAIMED");
+
+      service.event(fixture.device(), job, new JSONObject().put("eventId", "finished-" + job).put("status", "SPOOLED").put("spoolerJobId", "4"));
+      JSONObject deleted = service.deleteDevice(fixture.device(), "operator");
+      assertTrue(deleted.getBoolean("credentialRevoked"));
+      assertEquals(0, deleted.getInt("unknownJobs"));
+      assertEquals("SPOOLED", service.getJob(job).getString("status"));
+   }
+
+
+
+   /***************************************************************************
+    ** The same moment for a printer: its station claims a job for it just
+    ** before the delete locks, and the printer delete is refused.
+    ***************************************************************************/
+   @Test
+   void printerWhoseStationClaimsAJobBeforeTheDeleteLocksIsRefused() throws Exception
+   {
+      var fixture = PrintingProcessesTest.fixture();
+      PrintingService service = fixture.service();
+      service.heartbeat(fixture.device(), new JSONObject().put("agentVersion", "test"));
+      String job = submit(service, fixture.device());
+      assertFalse(service.printerDeletionPlan(fixture.printerId()).has("refusal"));
+
+      PrintingService deleting = beforeFirstLock(fixture, () -> assertFalse(service.claim(fixture.device()).isNull("job")));
+      PrintingException refused = assertThrows(PrintingException.class, () -> deleting.deletePrinter(fixture.printerId(), "operator"));
+      assertEquals(409, refused.getStatus());
+      assertTrue(String.valueOf(refused.getMessage()).startsWith("Printer Packing laser is printing 1 job right now on print station Packing station"), refused.getMessage());
+      assertUntouched(fixture, fixture.device(), job, "CLAIMED");
+   }
+
+
+
+   /***************************************************************************
+    ** A claim that is in flight holds the station's row lock with its job not
+    ** yet committed as claimed. The delete is seen waiting for that lock instead
+    ** of deciding from what it could read before, and refuses once the claim lands.
+    ***************************************************************************/
+   @Test
+   void deleteWaitsForAClaimInFlightAndThenRefuses() throws Exception
+   {
+      var fixture = PrintingProcessesTest.fixture();
+      PrintingService service = fixture.service();
+      execute(fixture, "SET DEFAULT_LOCK_TIMEOUT 60000");
+      service.heartbeat(fixture.device(), new JSONObject().put("agentVersion", "test"));
+      String job = submit(service, fixture.device());
+      ExecutorService executor = Executors.newSingleThreadExecutor();
+      try(Connection claiming = connection(fixture); var statement = claiming.createStatement())
+      {
+         claiming.setAutoCommit(false);
+         statement.executeQuery("SELECT id FROM printing_device WHERE id='" + fixture.device() + "' FOR UPDATE").close();
+         statement.executeUpdate("UPDATE printing_job SET status='CLAIMED' WHERE id='" + job + "'");
+         Future<JSONObject> delete = executor.submit(() -> service.deleteDevice(fixture.device(), "operator"));
+         awaitSessionWaitingForALock(fixture);
+         assertFalse(delete.isDone());
+         claiming.commit();
+         ExecutionException failed = assertThrows(ExecutionException.class, () -> delete.get(60, TimeUnit.SECONDS));
+         PrintingException refused = assertInstanceOf(PrintingException.class, failed.getCause());
+         assertEquals(409, refused.getStatus());
+         assertTrue(String.valueOf(refused.getMessage()).startsWith("Print station Packing station is connected and is printing 1 job right now"), refused.getMessage());
+      }
+      finally
+      {
+         executor.shutdownNow();
+      }
+      assertUntouched(fixture, fixture.device(), job, "CLAIMED");
+   }
+
+
+
+   /***************************************************************************
+    ** A printer that is printing on a connected station is refused by name, by
+    ** the service, by the review and by the final step, while another printer
+    ** of the selection is deleted. Once its station is disconnected the printer
+    ** is deleted and its job is closed as outcome unknown.
+    ***************************************************************************/
+   @Test
+   void printerThatIsPrintingOnALiveStationIsRefused() throws Exception
+   {
+      var fixture = PrintingProcessesTest.fixture();
+      grantDelete();
+      PrintingService service = fixture.service();
+      service.heartbeat(fixture.device(), new JSONObject().put("agentVersion", "test"));
+      String job = submit(service, fixture.device());
+      service.claim(fixture.device());
+      String refusal = "Printer Packing laser is printing 1 job right now on print station Packing station. Wait until it finishes, or disconnect the print station first (the result is then recorded as unknown), and delete it again.";
+
+      PrintingException refused = assertThrows(PrintingException.class, () -> service.deletePrinter(fixture.printerId(), "operator"));
+      assertEquals(409, refused.getStatus());
+      assertEquals(refusal, refused.getMessage());
+      assertEquals(refusal, service.printerDeletionPlan(fixture.printerId()).getString("refusal"));
+
+      RunBackendStepInput input = input(PrintingDeleteProcesses.PRINTERS, fixture.printerId(), fixture.otherPrinterId());
+      input.addValue(PrintingDeleteProcesses.CONFIRM, true);
+      PrintingDeleteProcesses.Transform review = new PrintingDeleteProcesses.Transform();
+      RunBackendStepOutput reviewed = new RunBackendStepOutput();
+      review.runOnePage(input, reviewed);
+      assertEquals(List.of(fixture.otherPrinterId()), reviewed.getRecords().stream().map(row -> row.getValueString("id")).toList());
+      assertEquals(List.of(refusal), refusals(review.getProcessSummary(reviewed, false)));
+
+      PrintingDeleteProcesses.Load load = new PrintingDeleteProcesses.Load();
+      load.runOnePage(input, new RunBackendStepOutput());
+      assertEquals(List.of(refusal), refusals(load.getProcessSummary(new RunBackendStepOutput(), true)));
+      assertNull(get(PrintingTables.PRINTER, fixture.otherPrinterId()));
+      assertNotNull(get(PrintingTables.PRINTER, fixture.printerId()));
+      assertEquals(0, count(fixture, "SELECT COUNT(*) FROM printing_deletion WHERE record_id='" + fixture.printerId() + "'"));
+      assertEquals(0, count(fixture, "SELECT COUNT(*) FROM printing_event WHERE job_id='" + job + "' AND event_origin='SERVER_DELETION'"));
+      assertEquals("CLAIMED", service.getJob(job).getString("status"));
+
+      service.deviceAction(fixture.device(), new JSONObject().put("requestId", "disconnect-1").put("issuedAt", Instant.now().toString()).put("action", "DISCONNECT"), "operator");
+      JSONObject deleted = service.deletePrinter(fixture.printerId(), "operator");
+      assertEquals(1, deleted.getInt("unknownJobs"));
+      assertEquals("OUTCOME_UNKNOWN", service.getJob(job).getString("status"));
+      assertEquals("Its printer was deleted before a result was reported; check the printer for output before printing again", get(PrintingTables.JOB, job).getValueString("message"));
+      assertNull(get(PrintingTables.PRINTER, fixture.printerId()));
+      assertNull(get(PrintingTables.DEVICE, fixture.device()).getValueString("revoked_at"));
+   }
+
+
+
+   /***************************************************************************
+    ** A station whose access was revoked earlier is deleted without a second
+    ** revocation, even with a job it never reported on. A delete of it whose
+    ** transaction fails changes nothing and can simply be run again. This is
+    ** also the state the first version left behind when its delete failed after
+    ** its revocation had committed.
+    ***************************************************************************/
+   @Test
+   void revokedStationIsDeletedWithoutASecondRevokeAndAFailedDeleteIsRetried() throws Exception
+   {
+      var fixture = PrintingProcessesTest.fixture();
+      PrintingService service = fixture.service();
+      service.heartbeat(fixture.device(), new JSONObject().put("agentVersion", "test"));
+      String sent = submit(service, fixture.device());
+      service.claim(fixture.device());
+      String queued = submit(service, fixture.device());
+      service.deviceAction(fixture.device(), new JSONObject().put("requestId", "revoke-1").put("issuedAt", Instant.now().toString()).put("action", "REVOKE"), "operator");
+      JSONObject plan = service.deviceDeletionPlan(fixture.device());
+      assertFalse(plan.getBoolean("credentialLive"));
+      assertFalse(plan.has("refusal"));
+      assertEquals(1, plan.getLong("jobsInProgress"));
+
+      execute(fixture, "ALTER TABLE printing_deletion ADD CONSTRAINT deletion_fails CHECK (kind='NOTHING')");
+      assertThrows(java.sql.SQLException.class, () -> service.deleteDevice(fixture.device(), "operator"));
+      assertEquals(1, count(fixture, "SELECT COUNT(*) FROM printing_device WHERE id='" + fixture.device() + "' AND enabled=0 AND revoked_at IS NOT NULL"));
+      assertEquals(1, count(fixture, "SELECT COUNT(*) FROM printing_printer WHERE id='" + fixture.printerId() + "'"));
+      assertEquals(1, count(fixture, "SELECT COUNT(*) FROM printing_device_command WHERE device_id='" + fixture.device() + "' AND action='REVOKE'"));
+      assertEquals(0, count(fixture, "SELECT COUNT(*) FROM printing_event WHERE event_origin='SERVER_DELETION'"));
+      assertEquals("CLAIMED", service.getJob(sent).getString("status"));
+      assertEquals("QUEUED", service.getJob(queued).getString("status"));
+      execute(fixture, "ALTER TABLE printing_deletion DROP CONSTRAINT deletion_fails");
+
+      JSONObject deleted = service.deleteDevice(fixture.device(), "operator");
+      assertFalse(deleted.getBoolean("credentialRevoked"));
+      assertEquals(1, deleted.getInt("printers"));
+      assertEquals(1, deleted.getInt("unknownJobs"));
+      assertEquals(1, deleted.getInt("cancelledJobs"));
+      assertEquals("OUTCOME_UNKNOWN", service.getJob(sent).getString("status"));
+      assertEquals("FAILED", service.getJob(queued).getString("status"));
+      assertEquals(0, count(fixture, "SELECT COUNT(*) FROM printing_device WHERE id='" + fixture.device() + "'"));
+      assertEquals(0, count(fixture, "SELECT COUNT(*) FROM printing_device_command WHERE device_id='" + fixture.device() + "'"));
+      assertEquals(1, count(fixture, "SELECT COUNT(*) FROM printing_deletion WHERE kind='DEVICE' AND record_id='" + fixture.device() + "' AND unknown_job_count=1 AND cancelled_job_count=1"));
+
+      execute(fixture, "UPDATE printing_job SET device_name=NULL, computer_name=NULL, printer_name=NULL, queue_name=NULL WHERE id='" + sent + "'");
+      service.initialize();
+      assertEquals(1, count(fixture, "SELECT COUNT(*) FROM printing_job WHERE id='" + sent + "' AND device_name IS NULL AND printer_name IS NULL"));
+   }
+
+
+
+   /***************************************************************************
+    ** A delete of a connected station whose transaction fails is rolled back
+    ** whole: the station keeps its access, its printer and its queued job, and
+    ** the final step says that nothing was changed for it. A foreign key from
+    ** print jobs that the delete runs into is named as the missing schema step.
+    ***************************************************************************/
+   @Test
+   void failedDeleteOfALiveStationChangesNothingAndTheForeignKeyIsNamed() throws Exception
+   {
+      var fixture = PrintingProcessesTest.fixture();
+      grantDelete();
+      PrintingService service = fixture.service();
+      service.heartbeat(fixture.device(), new JSONObject().put("agentVersion", "test"));
+      String job = submit(service, fixture.device());
+
+      execute(fixture, "ALTER TABLE printing_deletion ADD CONSTRAINT deletion_fails CHECK (kind='NOTHING')");
+      assertThrows(java.sql.SQLException.class, () -> service.deleteDevice(fixture.device(), "operator"));
+      assertUntouched(fixture, fixture.device(), job, "QUEUED");
+      RunBackendStepInput input = input(PrintingDeleteProcesses.DEVICES, fixture.device());
+      input.addValue(PrintingDeleteProcesses.CONFIRM, true);
+      QException failed = assertThrows(QException.class, () -> new PrintingDeleteProcesses.Load().runOnePage(input, new RunBackendStepOutput()));
+      assertEquals("Print station Packing station could not be deleted; nothing was changed for it. Earlier records in this selection were deleted.", failed.getMessage());
+      assertUntouched(fixture, fixture.device(), job, "QUEUED");
+      execute(fixture, "ALTER TABLE printing_deletion DROP CONSTRAINT deletion_fails");
+
+      execute(fixture, "ALTER TABLE printing_job ADD CONSTRAINT \"printing-job-station\" FOREIGN KEY (device_id) REFERENCES printing_device(id)");
+      PrintingException refused = assertThrows(PrintingException.class, () -> service.deleteDevice(fixture.device(), "operator"));
+      assertEquals(409, refused.getStatus());
+      assertEquals("Print jobs are still tied to their print station by a database foreign key (printing_job.device_id). Apply the schema step of this qbit-printing version, then delete again.", refused.getMessage());
+      assertUntouched(fixture, fixture.device(), job, "QUEUED");
+      execute(fixture, "ALTER TABLE printing_job DROP CONSTRAINT \"printing-job-station\"");
+
+      JSONObject deleted = service.deleteDevice(fixture.device(), "operator");
+      assertTrue(deleted.getBoolean("credentialRevoked"));
+      assertEquals(1, deleted.getInt("cancelledJobs"));
+      assertEquals("FAILED", service.getJob(job).getString("status"));
+   }
+
+
+
+   /***************************************************************************
+    ** A station that passed the review and then started printing is refused by
+    ** the final step, by name, and nothing changes for it.
+    ***************************************************************************/
+   @Test
+   void finalStepRefusesAStationThatStartedPrintingAfterTheReview() throws Exception
+   {
+      var fixture = PrintingProcessesTest.fixture();
+      grantDelete();
+      PrintingService service = fixture.service();
+      service.heartbeat(fixture.device(), new JSONObject().put("agentVersion", "test"));
+      String job = submit(service, fixture.device());
+      RunBackendStepInput input = input(PrintingDeleteProcesses.DEVICES, fixture.device());
+      input.addValue(PrintingDeleteProcesses.CONFIRM, true);
+      PrintingDeleteProcesses.Transform review = new PrintingDeleteProcesses.Transform();
+      RunBackendStepOutput reviewed = new RunBackendStepOutput();
+      review.runOnePage(input, reviewed);
+      assertEquals(List.of(fixture.device()), reviewed.getRecords().stream().map(row -> row.getValueString("id")).toList());
+      assertTrue(refusals(review.getProcessSummary(reviewed, false)).isEmpty());
+
+      service.claim(fixture.device());
+      PrintingDeleteProcesses.Load load = new PrintingDeleteProcesses.Load();
+      RunBackendStepOutput loaded = new RunBackendStepOutput();
+      load.runOnePage(input, loaded);
+      assertTrue(loaded.getRecords().isEmpty());
+      List<String> refused = refusals(load.getProcessSummary(loaded, true));
+      assertEquals(1, refused.size());
+      assertTrue(refused.getFirst().startsWith("Print station Packing station is connected and is printing 1 job right now"), refused.toString());
+      assertUntouched(fixture, fixture.device(), job, "CLAIMED");
+   }
+
+
+
+   /***************************************************************************
+    ** A record another administrator deletes while the review or the final step
+    ** is working on it is reported as no longer existing, and a plan that is
+    ** refused for another reason is reported with the record's name and the
+    ** reason. Neither stops the step.
+    ***************************************************************************/
+   @Test
+   void reviewAndFinalStepNameARecordThatWentAwayOrConflicts() throws Exception
+   {
+      var fixture = PrintingProcessesTest.fixture();
+      grantDelete();
+      String dock = enroll(fixture.service(), "Dock computer").getString("deviceId");
+      PrintingService racing = new PrintingService(source(fixture), "tenant-a")
+      {
+         // Another administrator deletes one station while its plan is read; the other is refused for a reason of its own.
+         @Override
+         public JSONObject deviceDeletionPlan(String deviceId) throws java.sql.SQLException
+         {
+            if(!deviceId.equals(fixture.otherDevice()))
+            {
+               throw new PrintingException(409, "It is being changed by another administrator");
+            }
+            super.deleteDevice(deviceId, "another administrator");
+            return super.deviceDeletionPlan(deviceId);
+         }
+
+
+         // Another administrator deletes the station just before this delete reaches it.
+         @Override
+         public JSONObject deleteDevice(String deviceId, String actor) throws java.sql.SQLException
+         {
+            super.deleteDevice(deviceId, "another administrator");
+            return super.deleteDevice(deviceId, actor);
+         }
+      };
+      fixture.instance().getQBits().values().stream().map(metadata -> metadata.getConfig()).filter(PrintingQBitConfig.class::isInstance).map(PrintingQBitConfig.class::cast).forEach(config -> config.withService(racing));
+
+      RunBackendStepInput input = input(PrintingDeleteProcesses.DEVICES, fixture.otherDevice(), fixture.device());
+      input.addValue(PrintingDeleteProcesses.CONFIRM, true);
+      PrintingDeleteProcesses.Transform review = new PrintingDeleteProcesses.Transform();
+      RunBackendStepOutput reviewed = new RunBackendStepOutput();
+      review.runOnePage(input, reviewed);
+      assertTrue(reviewed.getRecords().isEmpty());
+      assertEquals(List.of("Print station Other station no longer exists", "Print station Packing station: It is being changed by another administrator"), refusals(review.getProcessSummary(reviewed, false)));
+      assertEquals(1, count(fixture, "SELECT COUNT(*) FROM printing_device WHERE id='" + fixture.device() + "' AND enabled=1 AND revoked_at IS NULL"));
+
+      RunBackendStepInput last = input(PrintingDeleteProcesses.DEVICES, dock);
+      last.addValue(PrintingDeleteProcesses.CONFIRM, true);
+      PrintingDeleteProcesses.Load load = new PrintingDeleteProcesses.Load();
+      RunBackendStepOutput loaded = new RunBackendStepOutput();
+      load.runOnePage(last, loaded);
+      assertTrue(loaded.getRecords().isEmpty());
+      assertEquals(List.of("Print station Dock computer no longer exists"), refusals(load.getProcessSummary(loaded, true)));
+      assertEquals(1, count(fixture, "SELECT COUNT(*) FROM printing_deletion WHERE kind='DEVICE' AND record_id='" + dock + "' AND actor='another administrator'"));
+   }
+
+
+
+   /***************************************************************************
+    ** The approval route of the HTTP API answers for a removed printer with the
+    ** text it had before stations were renamed in the administrator's screens.
+    ***************************************************************************/
+   @Test
+   void approvalOfARemovedPrinterKeepsItsHttpApiText() throws Exception
+   {
+      var fixture = PrintingProcessesTest.fixture();
+      fixture.service().removePrinter(fixture.device(), "laser");
+      PrintingException refused = assertThrows(PrintingException.class, () -> fixture.service().enablePrinter(fixture.device(), "laser", true));
+      assertEquals(409, refused.getStatus());
+      assertEquals("Printer was removed; share it from the device again before changing its approval", refused.getMessage());
+   }
+
+
+
+   /***************************************************************************
+    ** Nothing of a refused or failed delete is left behind: the station keeps
+    ** its access and its printers, the job its status, and there is no deletion
+    ** record, deletion event or control receipt.
+    ***************************************************************************/
+   private static void assertUntouched(PrintingProcessesTest.Fixture fixture, String station, String job, String status) throws Exception
+   {
+      assertEquals(1, count(fixture, "SELECT COUNT(*) FROM printing_device WHERE id='" + station + "' AND enabled=1 AND revoked_at IS NULL"));
+      assertEquals(1, count(fixture, "SELECT COUNT(*) FROM printing_printer WHERE device_id='" + station + "'"));
+      assertEquals(1, count(fixture, "SELECT COUNT(*) FROM printing_job WHERE id='" + job + "' AND status='" + status + "'"));
+      assertEquals(0, count(fixture, "SELECT COUNT(*) FROM printing_deletion"));
+      assertEquals(0, count(fixture, "SELECT COUNT(*) FROM printing_event WHERE event_origin='SERVER_DELETION'"));
+      assertEquals(0, count(fixture, "SELECT COUNT(*) FROM printing_device_command WHERE device_id='" + station + "' AND action='REVOKE'"));
+   }
+
+
+
+   /***************************************************************************
+    ** Return once a database session is waiting for a lock that another holds.
+    ***************************************************************************/
+   private static void awaitSessionWaitingForALock(PrintingProcessesTest.Fixture fixture) throws Exception
+   {
+      long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+      while(count(fixture, "SELECT COUNT(*) FROM INFORMATION_SCHEMA.SESSIONS WHERE BLOCKER_ID IS NOT NULL") == 0)
+      {
+         assertTrue(System.nanoTime() < deadline, "No session waited for a lock");
+         TimeUnit.MILLISECONDS.sleep(10);
+      }
+   }
+
+
+
+   /***************************************************************************
+    ** The reasons listed on the line of records that are not deleted.
+    ***************************************************************************/
+   private static List<String> refusals(List<ProcessSummaryLineInterface> lines)
+   {
+      return lines.stream().map(ProcessSummaryLine.class::cast).filter(line -> line.getStatus() == Status.ERROR).flatMap(line -> line.getBulletsOfText().stream()).toList();
+   }
+
+
+
+   /***************************************************************************
+    ** The fixture's database as a data source, for another service on it.
+    ***************************************************************************/
+   private static DriverDataSource source(PrintingProcessesTest.Fixture fixture)
+   {
+      var backend = (com.kingsrook.qqq.backend.module.rdbms.model.metadata.RDBMSBackendMetaData) fixture.instance().getBackends().values().iterator().next();
+      return new DriverDataSource(backend.getJdbcUrl(), "sa", "");
+   }
+
+
+
+   /***************************************************************************
+    ** A step that arranges what another actor does at a chosen moment.
+    ***************************************************************************/
+   @FunctionalInterface
+   private interface Step
+   {
+      /************************************************************************
+       ** Do it.
+       ************************************************************************/
+      void run() throws Exception;
+   }
+
+
+
+   /***************************************************************************
+    ** A service on the fixture's database that runs the step once, immediately
+    ** before the first statement that takes a row lock (FOR UPDATE): whatever
+    ** the service read earlier it read without a lock.
+    ***************************************************************************/
+   private static PrintingService beforeFirstLock(PrintingProcessesTest.Fixture fixture, Step step)
+   {
+      DriverDataSource real = source(fixture);
+      AtomicBoolean ran = new AtomicBoolean();
+      DataSource hooked = (DataSource) Proxy.newProxyInstance(DataSource.class.getClassLoader(), new Class<?>[] {DataSource.class}, (proxy, method, arguments) ->
+      {
+         Object result = invoke(method, real, arguments);
+         if(!(result instanceof Connection connection))
+         {
+            return result;
+         }
+         return Proxy.newProxyInstance(Connection.class.getClassLoader(), new Class<?>[] {Connection.class}, (ignored, call, values) ->
+         {
+            if("prepareStatement".equals(call.getName()) && String.valueOf(values[0]).contains("FOR UPDATE") && ran.compareAndSet(false, true))
+            {
+               step.run();
+            }
+            return invoke(call, connection, values);
+         });
+      });
+      return new PrintingService(hooked, "tenant-a");
+   }
+
+
+
+   /***************************************************************************
+    ** Call through a proxy and surface the real failure, not its wrapper.
+    ***************************************************************************/
+   private static Object invoke(Method method, Object target, Object[] arguments) throws Throwable
+   {
+      try
+      {
+         return method.invoke(target, arguments);
+      }
+      catch(InvocationTargetException exception)
+      {
+         throw exception.getCause();
+      }
    }
 
 

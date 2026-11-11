@@ -60,8 +60,9 @@ before deploying this version.**
   record it will not delete, with the reason. Service: `PrintingService.deleteDevice(deviceId,
   actor)`, `deletePrinter(printerRowId, actor)`, and the read-only `deviceDeletionPlan` /
   `printerDeletionPlan`.
-  - A station is first revoked through the existing REVOKE control (credential rotated,
-    disconnected, pending commands closed), then, in one transaction: its queued jobs become
+  - A station is revoked through the existing REVOKE control (credential rotated,
+    disconnected, pending commands closed) and, in the same transaction (RC.4, below; it was
+    a separate step before): its queued jobs become
     `FAILED` ("Canceled before dispatch: its print station was deleted"); jobs it was sent
     without a reported result (`CLAIMED`, `RECEIVED`, `SUBMITTING`) become `OUTCOME_UNKNOWN`;
     each of those gets a `printing_event` row (`event_origin` `SERVER_DELETION`) naming the
@@ -134,6 +135,51 @@ before deploying this version.**
   the foreign key is left in place, deleting a station that has jobs is refused (409, naming
   the step) before anything is revoked. The previous library keeps working on the new schema;
   jobs it writes get their names when their station or printer is deleted.
+
+### 1.2.0-RC.4: a station delete decides its refusal under the lock
+
+No wire, contract or schema change; the schema step above is the same.
+
+- **Fixed: deleting a station could close a job as `OUTCOME_UNKNOWN` that the station had
+  just been sent and was about to print.** `deleteDevice` decided "connected and printing"
+  from a read without a lock, revoked the station, and only then locked and read again; a
+  revoked station never counts as connected, so the second read could not refuse. A station
+  that was idle at the first read and claimed a job before the revocation was deleted with
+  that job in its hands.
+- The delete is now one transaction. It takes the tenant admission lock and then the
+  station's row lock (the order the other paths use; a claim, a job event and a heartbeat
+  take the station's row lock before they change anything), decides the refusal there,
+  applies the REVOKE control on the same connection, closes the jobs, deletes the rows and
+  commits once. A claim either commits before the delete locks, and the delete is refused
+  (409, the station and its job untouched), or waits for the delete and is then answered
+  `404 Device not found`: the job was canceled by the delete and was never sent.
+- A delete that is refused or fails changes nothing. Before, a delete whose transaction
+  failed left the station revoked; now the revocation rolls back with the rest and the
+  delete can simply be run again. A station that an earlier version left revoked, or that
+  was revoked with **Revoke print station access**, is deleted without a second revocation.
+- The station's connection is woken once, after the commit. The revocation of a delete no
+  longer goes through the public `PrintingService.deviceAction`; a host that wraps that
+  method to observe revocations sees a delete in `printing_deletion` instead.
+- `deletePrinter` did not have the window (it decides under the station's row lock and
+  revokes nothing) and is unchanged.
+- **HTTP API text restored.** RC.3 changed one text an HTTP route returns, contrary to the
+  note above: approving or unapproving a removed printer (`PUT
+  /printing/v1/admin/devices/{deviceId}/printers/{printerId}`, 409) answers "Printer was
+  removed; share it from the device again before changing its approval" again. The other
+  text RC.3 changed ("Revoke the print station's access before removing it") is raised only
+  by `removeDevice`, which no HTTP or agent route calls, and stays.
+- `initialize()` fills `device_name` / `printer_name` only on jobs whose station or printer
+  still exists. Jobs of a deleted station or printer that have no name were rewritten with
+  the same nulls on every start. They are still read on every start; there is no index on
+  the name columns.
+- Tests added for: the claim that lands just before the delete locks (station and printer)
+  and the claim in flight that the delete waits for; a printer refused while it prints on a
+  connected station; an already revoked station; a failed transaction rolled back and
+  retried; the foreign-key violation (`23503`) named as the missing schema step; the final
+  step refusing a record that passed the review; the review naming a record that went away
+  or conflicts; a grouped read of print jobs counting the caller's tenant only. They run on
+  the in-memory database of the test suite; the build has no PostgreSQL driver or container
+  support, so the delete and the schema step are not exercised on PostgreSQL here.
 
 ## 1.1.2
 

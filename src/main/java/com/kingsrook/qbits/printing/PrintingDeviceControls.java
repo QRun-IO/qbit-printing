@@ -103,6 +103,41 @@ final class PrintingDeviceControls
    /** A native authorized queue snapshot must still match after taking the device lock. */
    JSONObject action(String deviceId, JSONObject request, String actor, @Nullable Set<String> authorizedQueue) throws SQLException
    {
+      Validated valid = validated(request, actor);
+      try(Connection connection = source.getConnection())
+      {
+         connection.setAutoCommit(false);
+         try
+         {
+            JSONObject response = apply(connection, deviceId, request, valid, actor, authorizedQueue);
+            connection.commit();
+            return response;
+         }
+         catch(Exception exception)
+         {
+            connection.rollback();
+            throw exception;
+         }
+      }
+   }
+
+
+   /** The same action inside a transaction its caller began and will commit or roll back; nothing is committed here. */
+   JSONObject action(Connection connection, String deviceId, JSONObject request, String actor) throws SQLException
+   {
+      return apply(connection, deviceId, request, validated(request, actor), actor, null);
+   }
+
+
+   /** The checked parts of one action request. */
+   private record Validated(String requestId, String action, @Nullable String jobId)
+   {
+   }
+
+
+   /** Strict input is refused before a connection or a lock is taken. */
+   private static Validated validated(JSONObject request, String actor)
+   {
       fields(request, Set.of("requestId", "issuedAt", "action", "jobId"));
       String requestId = text(request, "requestId", 128);
       if(!requestId.matches("[A-Za-z0-9._-]+"))
@@ -119,141 +154,136 @@ final class PrintingDeviceControls
       {
          throw new PrintingException(400, "A bounded authenticated actor is required");
       }
-      try(Connection connection = source.getConnection())
+      return new Validated(requestId, action, jobId);
+   }
+
+
+   /** Lock the device, replay a retained receipt or apply and record the action; the caller owns the transaction. */
+   private JSONObject apply(Connection connection, String deviceId, JSONObject request, Validated valid, String actor, @Nullable Set<String> authorizedQueue) throws SQLException
+   {
+      String requestId = valid.requestId();
+      String action = valid.action();
+      String jobId = valid.jobId();
+      JSONObject device = lock(connection, deviceId, false);
+      List<JSONObject> old = query(connection, "SELECT * FROM printing_device_command WHERE tenant_id=? AND device_id=? AND request_id=?", tenant, deviceId, requestId);
+      if(!old.isEmpty())
       {
-         connection.setAutoCommit(false);
-         try
+         if(!new JSONObject(old.getFirst().getString("request_json")).similar(request))
          {
-            JSONObject device = lock(connection, deviceId, false);
-            List<JSONObject> old = query(connection, "SELECT * FROM printing_device_command WHERE tenant_id=? AND device_id=? AND request_id=?", tenant, deviceId, requestId);
-            if(!old.isEmpty())
-            {
-               if(!new JSONObject(old.getFirst().getString("request_json")).similar(request))
-               {
-                  throw new PrintingException(409, "Request identity was already used for a different action");
-               }
-               connection.commit();
-               return record(old.getFirst());
-            }
-            Instant issued;
-            try
-            {
-               issued = Instant.parse(utc(request, "issuedAt"));
-            }
-            catch(java.time.format.DateTimeParseException exception)
-            {
-               throw new PrintingException(400, "Invalid action time");
-            }
-            Instant current = Instant.now();
-            if(issued.isBefore(current.minusSeconds(900)))
-            {
-               throw new PrintingException(410, "Action request expired; review a new action explicitly");
-            }
-            if(issued.isAfter(current.plusSeconds(60)))
-            {
-               throw new PrintingException(400, "Action time is too far in the future");
-            }
-            if(device.getInt("enabled") != 1 || device.has("revoked_at"))
-            {
-               throw new PrintingException(409, "Revoked devices require a new local enrollment");
-            }
-            if(!REMOTE.contains(action) && !Set.of("CLEAR_QUEUE", "REVOKE").contains(action) && device.getLong("control_revision") >= 9007199254740991L)
-            {
-               throw new PrintingException(409, "Control revision capacity reached");
-            }
-            expire(connection, deviceId);
-            update(connection, "DELETE FROM printing_device_command WHERE id IN (SELECT id FROM printing_device_command WHERE tenant_id=? AND device_id=? AND status<>'PENDING' AND created_at<? AND expires_at<? ORDER BY created_at,id LIMIT 200)", tenant, deviceId, Instant.now().minusSeconds(7 * 86400).toString(), Instant.now().toString());
-            long history = count(connection, "SELECT COUNT(*) AS n FROM printing_device_command WHERE tenant_id=? AND device_id=?", tenant, deviceId);
-            if(history >= 1000 && !"REVOKE".equals(action))
-            {
-               throw new PrintingException(429, "Device control receipt capacity reached; receipts are retained and revocation remains available");
-            }
-            String id = UUID.randomUUID().toString();
-            String now = current.toString();
-            String expires = current.plusSeconds(900).toString();
-            String result = null;
-            Integer cancelled = null;
-            if(REMOTE.contains(action))
-            {
-               if(device.getInt("control_version") != 1 || !new JSONArray(device.getString("control_capabilities")).toList().contains(action))
-               {
-                  throw new PrintingException(409, "CONTROL_UNSUPPORTED");
-               }
-               if(count(connection, "SELECT COUNT(*) AS n FROM printing_device_command WHERE tenant_id=? AND device_id=? AND status='PENDING'", tenant, deviceId) >= 100)
-               {
-                  throw new PrintingException(429, "Too many pending device commands");
-               }
-               if(jobId != null)
-               {
-                  List<JSONObject> jobs = query(connection, "SELECT id,status,spooler_job_id FROM printing_job WHERE tenant_id=? AND device_id=? AND id=?", tenant, deviceId, jobId);
-                  if(jobs.isEmpty())
-                  {
-                     throw new PrintingException(404, "Job not found");
-                  }
-                  if(!Set.of("SPOOLED", "SPOOLER_COMPLETED").contains(jobs.getFirst().getString("status")) || jobs.getFirst().optString("spooler_job_id").isBlank())
-                  {
-                     throw new PrintingException(409, "Only an owned job with a recorded spool identity can be canceled");
-                  }
-               }
-            }
-            else if("CLEAR_QUEUE".equals(action))
-            {
-               if(authorizedQueue != null)
-               {
-                  Set<String> currentQueue = new java.util.HashSet<>();
-                  for(JSONObject row : query(connection, "SELECT id FROM printing_job WHERE tenant_id=? AND device_id=? AND status='QUEUED' LIMIT 10001", tenant, deviceId))
-                  {
-                     currentQueue.add(row.getString("id"));
-                  }
-                  if(!currentQueue.equals(authorizedQueue))
-                  {
-                     throw new PrintingException(409, "The queue changed; review the current authorized jobs before retrying");
-                  }
-               }
-               cancelled = update(connection, "UPDATE printing_job SET status='FAILED',message=? WHERE tenant_id=? AND device_id=? AND status='QUEUED'", PrintingService.CANCELED_BEFORE_DISPATCH, tenant, deviceId);
-               result = "QUEUED_JOBS_CANCELLED";
-            }
-            else if("REVOKE".equals(action))
-            {
-               update(connection, "UPDATE printing_device SET enabled=0,token_hash=?,revoked_at=?,dispatch_paused=1,connection_state='DISCONNECTED',control_revision=? WHERE tenant_id=? AND id=?", UUID.randomUUID().toString(), now, Math.min(9007199254740991L, device.getLong("control_revision") + 1), tenant, deviceId);
-               update(connection, "UPDATE printing_device_command SET status='OUTCOME_UNKNOWN' WHERE tenant_id=? AND device_id=? AND status='PENDING'", tenant, deviceId);
-               result = "CREDENTIAL_REVOKED";
-            }
-            else
-            {
-               int paused = device.getInt("dispatch_paused");
-               String connected = device.getString("connection_state");
-               if("PAUSE_DISPATCH".equals(action))
-               {
-                  paused = 1;
-               }
-               if("RESUME_DISPATCH".equals(action))
-               {
-                  paused = 0;
-               }
-               if("DISCONNECT".equals(action))
-               {
-                  connected = "DISCONNECTED";
-               }
-               if("RECONNECT".equals(action))
-               {
-                  connected = "CONNECTED";
-               }
-               update(connection, "UPDATE printing_device SET dispatch_paused=?,connection_state=?,control_revision=control_revision+1 WHERE tenant_id=? AND id=?", paused, connected, tenant, deviceId);
-               result = "DESIRED_STATE_UPDATED";
-            }
-            update(connection, "INSERT INTO printing_device_command (id,tenant_id,device_id,request_id,action,job_id,actor,request_json,status,created_at,expires_at,result_code,cancelled_job_count) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-               id, tenant, deviceId, requestId, action, jobId, actor, request.toString(), REMOTE.contains(action) ? "PENDING" : "SUCCEEDED", now, expires, result, cancelled);
-            JSONObject response = record(command(connection, deviceId, id));
-            connection.commit();
-            return response;
+            throw new PrintingException(409, "Request identity was already used for a different action");
          }
-         catch(Exception exception)
+         return record(old.getFirst());
+      }
+      Instant issued;
+      try
+      {
+         issued = Instant.parse(utc(request, "issuedAt"));
+      }
+      catch(java.time.format.DateTimeParseException exception)
+      {
+         throw new PrintingException(400, "Invalid action time");
+      }
+      Instant current = Instant.now();
+      if(issued.isBefore(current.minusSeconds(900)))
+      {
+         throw new PrintingException(410, "Action request expired; review a new action explicitly");
+      }
+      if(issued.isAfter(current.plusSeconds(60)))
+      {
+         throw new PrintingException(400, "Action time is too far in the future");
+      }
+      if(device.getInt("enabled") != 1 || device.has("revoked_at"))
+      {
+         throw new PrintingException(409, "Revoked devices require a new local enrollment");
+      }
+      if(!REMOTE.contains(action) && !Set.of("CLEAR_QUEUE", "REVOKE").contains(action) && device.getLong("control_revision") >= 9007199254740991L)
+      {
+         throw new PrintingException(409, "Control revision capacity reached");
+      }
+      expire(connection, deviceId);
+      update(connection, "DELETE FROM printing_device_command WHERE id IN (SELECT id FROM printing_device_command WHERE tenant_id=? AND device_id=? AND status<>'PENDING' AND created_at<? AND expires_at<? ORDER BY created_at,id LIMIT 200)", tenant, deviceId, Instant.now().minusSeconds(7 * 86400).toString(), Instant.now().toString());
+      long history = count(connection, "SELECT COUNT(*) AS n FROM printing_device_command WHERE tenant_id=? AND device_id=?", tenant, deviceId);
+      if(history >= 1000 && !"REVOKE".equals(action))
+      {
+         throw new PrintingException(429, "Device control receipt capacity reached; receipts are retained and revocation remains available");
+      }
+      String id = UUID.randomUUID().toString();
+      String now = current.toString();
+      String expires = current.plusSeconds(900).toString();
+      String result = null;
+      Integer cancelled = null;
+      if(REMOTE.contains(action))
+      {
+         if(device.getInt("control_version") != 1 || !new JSONArray(device.getString("control_capabilities")).toList().contains(action))
          {
-            connection.rollback();
-            throw exception;
+            throw new PrintingException(409, "CONTROL_UNSUPPORTED");
+         }
+         if(count(connection, "SELECT COUNT(*) AS n FROM printing_device_command WHERE tenant_id=? AND device_id=? AND status='PENDING'", tenant, deviceId) >= 100)
+         {
+            throw new PrintingException(429, "Too many pending device commands");
+         }
+         if(jobId != null)
+         {
+            List<JSONObject> jobs = query(connection, "SELECT id,status,spooler_job_id FROM printing_job WHERE tenant_id=? AND device_id=? AND id=?", tenant, deviceId, jobId);
+            if(jobs.isEmpty())
+            {
+               throw new PrintingException(404, "Job not found");
+            }
+            if(!Set.of("SPOOLED", "SPOOLER_COMPLETED").contains(jobs.getFirst().getString("status")) || jobs.getFirst().optString("spooler_job_id").isBlank())
+            {
+               throw new PrintingException(409, "Only an owned job with a recorded spool identity can be canceled");
+            }
          }
       }
+      else if("CLEAR_QUEUE".equals(action))
+      {
+         if(authorizedQueue != null)
+         {
+            Set<String> currentQueue = new java.util.HashSet<>();
+            for(JSONObject row : query(connection, "SELECT id FROM printing_job WHERE tenant_id=? AND device_id=? AND status='QUEUED' LIMIT 10001", tenant, deviceId))
+            {
+               currentQueue.add(row.getString("id"));
+            }
+            if(!currentQueue.equals(authorizedQueue))
+            {
+               throw new PrintingException(409, "The queue changed; review the current authorized jobs before retrying");
+            }
+         }
+         cancelled = update(connection, "UPDATE printing_job SET status='FAILED',message=? WHERE tenant_id=? AND device_id=? AND status='QUEUED'", PrintingService.CANCELED_BEFORE_DISPATCH, tenant, deviceId);
+         result = "QUEUED_JOBS_CANCELLED";
+      }
+      else if("REVOKE".equals(action))
+      {
+         update(connection, "UPDATE printing_device SET enabled=0,token_hash=?,revoked_at=?,dispatch_paused=1,connection_state='DISCONNECTED',control_revision=? WHERE tenant_id=? AND id=?", UUID.randomUUID().toString(), now, Math.min(9007199254740991L, device.getLong("control_revision") + 1), tenant, deviceId);
+         update(connection, "UPDATE printing_device_command SET status='OUTCOME_UNKNOWN' WHERE tenant_id=? AND device_id=? AND status='PENDING'", tenant, deviceId);
+         result = "CREDENTIAL_REVOKED";
+      }
+      else
+      {
+         int paused = device.getInt("dispatch_paused");
+         String connected = device.getString("connection_state");
+         if("PAUSE_DISPATCH".equals(action))
+         {
+            paused = 1;
+         }
+         if("RESUME_DISPATCH".equals(action))
+         {
+            paused = 0;
+         }
+         if("DISCONNECT".equals(action))
+         {
+            connected = "DISCONNECTED";
+         }
+         if("RECONNECT".equals(action))
+         {
+            connected = "CONNECTED";
+         }
+         update(connection, "UPDATE printing_device SET dispatch_paused=?,connection_state=?,control_revision=control_revision+1 WHERE tenant_id=? AND id=?", paused, connected, tenant, deviceId);
+         result = "DESIRED_STATE_UPDATED";
+      }
+      update(connection, "INSERT INTO printing_device_command (id,tenant_id,device_id,request_id,action,job_id,actor,request_json,status,created_at,expires_at,result_code,cancelled_job_count) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+         id, tenant, deviceId, requestId, action, jobId, actor, request.toString(), REMOTE.contains(action) ? "PENDING" : "SUCCEEDED", now, expires, result, cancelled);
+      return record(command(connection, deviceId, id));
    }
 
 
