@@ -116,6 +116,9 @@ public class PrintingQBitProducer implements QBitProducer
       printers.withField(new QFieldMetaData("media_profiles_json", QFieldType.STRING).withLabel("Reported queue default media"));
       QTableMetaData jobs = table(PrintingTables.JOB, "Print jobs", List.of("id", "tenant_id", "device_id", "printer_row_id", "title", "format", "content_hash", "options_json", "idempotency_key", "created_at", "status", "message", "spooler_job_id"));
       jobs.withField(new QFieldMetaData("content_length", QFieldType.INTEGER).withLabel("Document size (bytes)"));
+      // created_at stays the ISO-8601 text the queue SQL orders by; created_time is the same instant as a real date-time for relative filters, sorting and date buckets.
+      jobs.withField(new QFieldMetaData("created_time", QFieldType.DATE_TIME).withLabel("Created"));
+      jobs.getField("created_at").withLabel("Created at (ISO text)");
       QTableMetaData commands = table(PrintingTables.COMMAND, "Device control history", List.of("id", "tenant_id", "device_id", "request_id", "action", "job_id", "actor", "status", "created_at", "expires_at", "result_code"));
       commands.withField(new QFieldMetaData("cancelled_job_count", QFieldType.INTEGER).withLabel("Queued jobs canceled"));
       commands.getField("device_id").withLabel("Print device").withPossibleValueSourceName(PrintingTables.DEVICE);
@@ -163,7 +166,7 @@ public class PrintingQBitProducer implements QBitProducer
       instance.addPossibleValueSource(com.kingsrook.qqq.backend.core.model.metadata.possiblevalues.QPossibleValueSource.newForTable(PrintingTables.JOB));
       layout(devices, List.of("name", "device_status", "control_status", "location", "facility_id", "last_seen_at"));
       layout(printers, List.of("name", "location", "description", "device_id", "status", "enabled", "available", "last_seen_at"));
-      layout(jobs, List.of("title", "device_id", "printer_row_id", "status", "created_at", "format"));
+      layout(jobs, List.of("title", "device_id", "printer_row_id", "status", "created_time", "format"));
       layout(commands, List.of("device_id", "action", "command_status", "created_at", "expires_at", "result_code", "cancelled_job_count"));
       instance.addTable(devices);
       instance.addTable(printers);
