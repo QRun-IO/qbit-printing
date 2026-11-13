@@ -507,30 +507,25 @@ class PrintingProcessesTest
 
 
    /***************************************************************************
-    ** Remove printers archives the selection: hidden from the list, the approval
-    ** frame, claims and the selectors, history kept; a re-shared queue returns
-    ** exposed but awaiting approval again.
+    ** The Remove printers action is retired; a printer the service archives for
+    ** a host that calls it is still hidden from the list, the approval frame,
+    ** claims and the selectors, with its history kept, and a re-shared queue
+    ** returns exposed but awaiting approval again.
     ***************************************************************************/
    @Test
    void removedPrintersAreArchivedUntilTheDeviceSharesThemAgain() throws Exception
    {
       Fixture fixture = fixture();
-      var process = fixture.instance().getProcess("printingRemoveSelectedPrinters");
-      assertEquals("Remove printers", process.getLabel());
-      assertEquals(PrintingTables.PRINTER, process.getTableName());
-      assertEquals(1, process.getMinInputRecords());
-      assertEquals(PrintingAdminPermission.class.getName(), process.getPermissionRules().getCustomPermissionChecker().getName());
+      assertEquals(null, fixture.instance().getProcess("printingRemoveSelectedPrinters"));
+      assertEquals("Delete printers", fixture.instance().getProcess(PrintingDeleteProcesses.PRINTERS).getLabel());
+      assertThrows(QException.class, () -> new PrintingProcesses.SelectedLoad().runOnePage(new RunBackendStepInput().withProcessName("printingRemoveSelectedPrinters")
+         .withRecords(List.of(new QRecord().withValue("id", fixture.printerId()))), new RunBackendStepOutput()));
+      assertEquals(1, fixture.service().printers(fixture.device()).length());
       assertEquals("Removed at", fixture.instance().getTable(PrintingTables.PRINTER).getField("removed_at").getLabel());
       assertEquals("Removed at", fixture.instance().getTable(PrintingTables.DEVICE).getField("removed_at").getLabel());
       String queued = PrintingProcesses.submitTest(PrintingProcesses.resolvePrinter(fixture.printerId(), fixture.device()), true);
-      RunBackendStepOutput preview = new RunBackendStepOutput();
-      new PrintingProcesses.SelectedTransform().runOnePage(new RunBackendStepInput().withProcessName(process.getName())
-         .withRecords(List.of(new QRecord().withValue("id", fixture.printerId()))), preview);
-      assertEquals(1, preview.getRecords().size());
       assertEquals(1, fixture.service().printers(fixture.device()).length());
-      var result = new RunProcessAction().execute(new RunProcessInput().withProcessName(process.getName())
-         .withValue("recordIds", fixture.printerId()).withFrontendStepBehavior(RunProcessInput.FrontendStepBehavior.SKIP));
-      assertFalse(result.getException().isPresent(), () -> result.getException().toString());
+      fixture.service().removePrinter(fixture.device(), "laser");
       assertEquals(0, fixture.service().printers(fixture.device()).length());
       assertEquals(0, fixture.service().printerApprovals(fixture.device()).length());
       assertTrue(fixture.service().claim(fixture.device()).isNull("job"));
@@ -549,9 +544,7 @@ class PrintingProcessesTest
       var filter = selector.getPossibleValueSourceFilter().clone();
       filter.interpretValues(Map.of("input", Map.of("deviceId", fixture.device())), PossibleValueSearchFilterUseCase.FORM);
       assertTrue(new SearchPossibleValueSourceAction().execute(new SearchPossibleValueSourceInput().withPossibleValueSourceName(PrintingTables.PRINTER).withDefaultQueryFilter(filter)).getResults().isEmpty());
-      var replay = new RunProcessAction().execute(new RunProcessInput().withProcessName(process.getName())
-         .withValue("recordIds", fixture.printerId()).withFrontendStepBehavior(RunProcessInput.FrontendStepBehavior.SKIP));
-      assertFalse(replay.getException().isPresent(), () -> replay.getException().toString());
+      fixture.service().removePrinter(fixture.device(), "laser");
       fixture.service().inventory(fixture.device(), new JSONArray().put(new JSONObject().put("printerId", "laser").put("name", "Packing laser").put("formats", new JSONArray(List.of("PDF")))));
       JSONObject shared = fixture.service().printers(fixture.device()).getJSONObject(0);
       assertTrue(shared.getBoolean("available"));

@@ -48,6 +48,7 @@ import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -133,23 +134,31 @@ class PrintingDeviceProcessesTest
 
 
    /***************************************************************************
-    ** Remove device revokes through the existing control, archives the device and
-    ** its printers, keeps job history readable, and replays without a new command.
+    ** The older Remove actions are retired: no process, label or control action
+    ** of that name is registered, Delete is, and the REVOKE control belongs to
+    ** Revoke access alone. The archive the service still performs for a host
+    ** that calls it (a revoked station and its printers marked removed, job
+    ** history readable, a second call changing nothing) is unchanged.
     ***************************************************************************/
    @Test
-   void removeDeviceRevokesArchivesAndKeepsHistory() throws Exception
+   void removeActionsAreRetiredAndTheServiceArchiveKeepsHistory() throws Exception
    {
       var fixture = PrintingProcessesTest.fixture();
-      var process = fixture.instance().getProcess(PrintingDeviceProcesses.Action.REMOVE.process);
-      assertEquals("Remove print station", process.getLabel());
-      assertTrue(process.getStep("confirmControl") instanceof com.kingsrook.qqq.backend.core.model.metadata.processes.QFrontendStepMetaData);
-      assertTrue(PrintingDeviceProcesses.Action.REMOVE.preview.contains("history is kept"));
+      assertNull(fixture.instance().getProcess("printingRemoveDevices"));
+      assertNull(fixture.instance().getProcess("printingRemoveSelectedPrinters"));
+      assertEquals(List.of(), fixture.instance().getProcesses().values().stream()
+         .filter(process -> process.getName().toLowerCase(java.util.Locale.ROOT).contains("remove") || String.valueOf(process.getLabel()).startsWith("Remove")).map(process -> process.getName()).toList());
+      assertEquals(List.of(PrintingDeviceProcesses.Action.REVOKE), java.util.Arrays.stream(PrintingDeviceProcesses.Action.values()).filter(action -> "REVOKE".equals(action.wire)).toList());
+      assertEquals(PrintingDeviceProcesses.Action.values().length, java.util.Arrays.stream(PrintingDeviceProcesses.Action.values()).map(action -> action.wire).distinct().count());
+      assertEquals("Delete print stations", fixture.instance().getProcess(PrintingDeleteProcesses.DEVICES).getLabel());
+      assertEquals("Delete printers", fixture.instance().getProcess(PrintingDeleteProcesses.PRINTERS).getLabel());
       String job = submit(fixture.service(), fixture.device());
-      RunBackendStepInput input = prepared(PrintingDeviceProcesses.Action.REMOVE, fixture.device());
-      assertThrows(QException.class, () -> new PrintingDeviceProcesses.Load().runOnePage(input, new RunBackendStepOutput()));
+      assertEquals(409, assertThrows(PrintingException.class, () -> fixture.service().removeDevice(fixture.device())).getStatus());
       assertEquals(2, fixture.service().devices().length());
+      RunBackendStepInput input = prepared(PrintingDeviceProcesses.Action.REVOKE, fixture.device());
       input.addValue(PrintingDeviceProcesses.CONFIRM, true);
       new PrintingDeviceProcesses.Load().runOnePage(input, new RunBackendStepOutput());
+      fixture.service().removeDevice(fixture.device());
       QRecord device = get(PrintingTables.DEVICE, fixture.device());
       assertFalse(device.getValueString("revoked_at").isBlank());
       assertFalse(device.getValueString("removed_at").isBlank());
@@ -166,7 +175,7 @@ class PrintingDeviceProcessesTest
       var commands = fixture.service().deviceCommandsPage(fixture.device(), 50, null).getJSONArray("commands");
       assertEquals(1, commands.length());
       assertEquals("REVOKE", commands.getJSONObject(0).getString("action"));
-      new PrintingDeviceProcesses.Load().runOnePage(input, new RunBackendStepOutput());
+      fixture.service().removeDevice(fixture.device());
       assertEquals(1, fixture.service().deviceCommandsPage(fixture.device(), 50, null).getJSONArray("commands").length());
       assertEquals(device.getValueString("removed_at"), get(PrintingTables.DEVICE, fixture.device()).getValueString("removed_at"));
       QueryInput visible = new QueryInput().withTableName(PrintingTables.DEVICE).withFilter(new QQueryFilter().withCriteria("removed_at", QCriteriaOperator.IS_BLANK));
@@ -175,9 +184,7 @@ class PrintingDeviceProcessesTest
       revokedOnly.addValue(PrintingDeviceProcesses.CONFIRM, true);
       new PrintingDeviceProcesses.Load().runOnePage(revokedOnly, new RunBackendStepOutput());
       assertEquals(1, fixture.service().devices().length());
-      RunBackendStepInput removeRevoked = prepared(PrintingDeviceProcesses.Action.REMOVE, fixture.otherDevice());
-      removeRevoked.addValue(PrintingDeviceProcesses.CONFIRM, true);
-      new PrintingDeviceProcesses.Load().runOnePage(removeRevoked, new RunBackendStepOutput());
+      fixture.service().removeDevice(fixture.otherDevice());
       assertEquals(0, fixture.service().devices().length());
       assertEquals(1, fixture.service().deviceCommandsPage(fixture.otherDevice(), 50, null).getJSONArray("commands").length());
    }

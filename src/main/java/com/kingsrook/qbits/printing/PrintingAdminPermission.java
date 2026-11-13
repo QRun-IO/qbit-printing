@@ -52,7 +52,7 @@ public class PrintingAdminPermission extends UseOtherPermissionNameCustomPermiss
    {
       if(QContext.getQSession() == null || !QContext.getQSession().hasPermission("printing_admin"))
       {
-         throw new QPermissionDeniedException("Printing administrator permission is required");
+         throw new QPermissionDeniedException(PrintingMessages.notAllowed(QContext.getQSession() != null, PrintingMessages.MANAGE_STATIONS, PrintingMessages.ADMIN_GRANT));
       }
    }
 }

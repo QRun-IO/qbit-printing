@@ -120,7 +120,7 @@ class PrintingExtractTest
             checked++;
          }
       }
-      assertEquals(18, checked);
+      assertEquals(16, checked);
    }
 
 

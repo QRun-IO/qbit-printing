@@ -727,7 +727,7 @@ public class PrintingService
    {
       if(deviceId == null || token == null || token.length() > 128 || principalId == null || principalId.isBlank() || principalId.length() > 200)
       {
-         throw new PrintingException(403, "User or device is not authorized");
+         throw new PrintingException(403, PrintingMessages.HTTP_STATION_REFUSED);
       }
       try(Connection connection = dataSource.getConnection())
       {
@@ -737,7 +737,7 @@ public class PrintingService
             List<JSONObject> rows = query(connection, "SELECT token_hash,bound_user_id FROM printing_device WHERE tenant_id=? AND id=? AND enabled=1 AND revoked_at IS NULL FOR UPDATE", tenantId, deviceId);
             if(rows.isEmpty() || !MessageDigest.isEqual(rows.getFirst().getString("token_hash").getBytes(StandardCharsets.UTF_8), hash(token).getBytes(StandardCharsets.UTF_8)))
             {
-               throw new PrintingException(403, "User or device is not authorized");
+               throw new PrintingException(403, PrintingMessages.HTTP_STATION_REFUSED);
             }
             String owner = rows.getFirst().optString("bound_user_id", null);
             if(owner == null && bind)
@@ -746,7 +746,7 @@ public class PrintingService
             }
             else if(!principalId.equals(owner))
             {
-               throw new PrintingException(403, "User or device is not authorized");
+               throw new PrintingException(403, PrintingMessages.HTTP_STATION_REFUSED);
             }
             connection.commit();
          }
@@ -938,6 +938,9 @@ public class PrintingService
     ** and the PRINTERS frame, but its row and job history stay. A later inventory
     ** that shares the same queue again brings it back exposed and not approved.
     ** Removing an already removed printer changes nothing.
+    **
+    ** Service API only since 1.2.0: no screen action and no HTTP or agent route
+    ** calls it (the Remove printers action is retired in favor of Delete printers).
     ***************************************************************************/
    public void removePrinter(String deviceId, String printerId) throws SQLException
    {
@@ -962,6 +965,10 @@ public class PrintingService
     ** (credential rotation, disconnect, pending-command outcome); this method
     ** never performs it and refuses a device that still holds a live credential.
     ** A removed device cannot be restored; a new enrollment creates a new device.
+    **
+    ** Service API only since 1.2.0: no screen action and no HTTP or agent route
+    ** calls it (the Remove print station action is retired in favor of Delete
+    ** print stations).
     ***************************************************************************/
    public void removeDevice(String deviceId) throws SQLException
    {

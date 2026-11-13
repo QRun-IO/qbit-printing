@@ -7,8 +7,10 @@ their permissions; this is an additive operator API, not a device bearer API.
 Hosts grant `printing_operator` and the `printing_tenant` security key. The native
 `printingSubmit` process remains the domain write permission. Current device and
 printer table/record security, credential scopes and client-channel ceilings apply
-on every operation. Generic job/command history, table writes, enrollment and
-device management remain administrator-only. Hosts may add destination locks.
+on every operation. Since 1.2.0 an operator also reads the tenant's print jobs
+through the native table (read only, every job of the tenant; see the changelog).
+Command and deletion history, table writes, enrollment and device management
+remain administrator-only. Hosts may add destination locks.
 Native callbacks cannot replace the initiating actor, session, instance, service
 or row-security context. Submission rechecks current process, credential, channel
 and destination authority after loading/storage callbacks and before commit.

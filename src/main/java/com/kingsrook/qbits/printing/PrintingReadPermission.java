@@ -21,7 +21,7 @@
 package com.kingsrook.qbits.printing;
 
 
-import com.kingsrook.qqq.backend.core.context.QContext;
+import java.util.Set;
 import com.kingsrook.qqq.backend.core.exceptions.QPermissionDeniedException;
 import com.kingsrook.qqq.backend.core.model.actions.AbstractActionInput;
 import com.kingsrook.qqq.backend.core.model.actions.metadata.MetaDataInput;
@@ -37,17 +37,28 @@ import org.jspecify.annotations.Nullable;
 
 /*******************************************************************************
  ** Operational rows are read-only; mutations must pass PrintingService validation.
+ **
+ ** Who may read which table:
+ ** - print stations, printers and print jobs: a holder of printing_operator or
+ **   printing_admin. An operator reads every job of the tenant (the tenant lock
+ **   on the table is the boundary, as it is for stations and printers), with the
+ **   same fields an administrator reads. The table has no field for a job's
+ **   document, its storage reference or its retained binding.
+ ** - control history, deletion history and anything else: printing_admin only.
  *******************************************************************************/
 public class PrintingReadPermission extends PrintingAdminPermission
 {
+   static final Set<String> OPERATOR_READABLE = Set.of(PrintingTables.DEVICE, PrintingTables.PRINTER, PrintingTables.JOB);
+
+
+
    /***************************************************************************
-    ** Require explicit printing administrator access and reject generic writes.
+    ** Require the read grant of the table and reject generic writes from everybody.
     ***************************************************************************/
    @Override
    public void checkPermissionsThrowing(AbstractActionInput input, @Nullable MetaDataWithPermissionRules metadata) throws QPermissionDeniedException
    {
-      if(metadata instanceof com.kingsrook.qqq.backend.core.model.metadata.tables.QTableMetaData table
-         && (PrintingTables.DEVICE.equals(table.getName()) || PrintingTables.PRINTER.equals(table.getName())))
+      if(metadata instanceof com.kingsrook.qqq.backend.core.model.metadata.tables.QTableMetaData table && OPERATOR_READABLE.contains(table.getName()))
       {
          new PrintingOperatorPermission().checkPermissionsThrowing(input, metadata);
       }

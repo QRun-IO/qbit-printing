@@ -97,15 +97,16 @@ before deploying this version.**
   - New permission **`printing_delete`** (`PrintingDeletePermission`). Both actions require
     `printing_delete` **and** `printing_admin`; `printing_admin` alone does not delete and is
     not offered the actions. A host grants it where it grants the others.
-  - **Remove printers**, **Remove print station** and **Revoke print station access** are
-    unchanged (same process names, `printing_admin`). Remove still archives (`removed_at`,
-    record kept); a removed record can be deleted.
+  - **Revoke print station access** is unchanged (same process name, `printing_admin`).
+    **Remove printers** and **Remove print station** were unchanged in RC.3 and RC.4 and are
+    retired in RC.5 (below); a record they archived (`removed_at`) can be deleted.
 - **A grouped read is a read.** `PrintingReadPermission` let a query, a get and a count
   through and refused everything else as a write, so an aggregate ("print jobs by format")
   was refused for everybody, administrators included, wherever permissions are enforced. It
   now accepts `AggregateInput` and `ExportInput` with exactly the permission a query needs
   (`printing_operator` or `printing_admin` on stations and printers, `printing_admin` on the
-  other tables). Inserts, updates and deletes through table actions stay refused.
+  other tables; RC.5, below, adds print jobs to what an operator reads). Inserts, updates and
+  deletes through table actions stay refused.
 - Schema step for a host that owns the schema (PostgreSQL, one transaction):
 
   ```sql
@@ -182,6 +183,108 @@ No wire, contract or schema change; the schema step above is the same.
   or conflicts; a grouped read of print jobs counting the caller's tenant only. They run on
   the in-memory database of the test suite; the build has no PostgreSQL driver or container
   support, so the delete and the schema step are not exercised on PostgreSQL here.
+
+### 1.2.0-RC.5: operators read print jobs; Remove actions retired; plain refusal messages
+
+No wire, contract or schema change (extension 2.4.0, wire v1, subprotocol unchanged; the
+published OpenAPI document changes in description text only). Print clients need no update.
+**A host reviews the upgrade notes at the end of this section.**
+
+- **A holder of `printing_operator` reads print jobs, read only.** `PrintingReadPermission`
+  let an operator read print stations and printers and required `printing_admin` for print
+  jobs, so a person who prints could not see what was printed. An operator now has every
+  read shape on `printing_job` that an administrator has: query, get, count, aggregate and
+  export.
+  - What an operator sees: **every print job of their tenant**, whoever submitted it, the
+    same as print stations and printers. The tenant lock on the table (`printing_tenant`) is
+    the boundary; a host that wants a narrower view adds its own record lock, as it can for
+    stations and printers.
+  - The fields are the ones an administrator reads: identifiers, title, format, status and
+    status message, the names of the station and printer, the spooler job id, the document's
+    size and SHA-256 (`content_hash`), the print options (`options_json`) and the request's
+    idempotency key. The table has never had a field for the document, its storage
+    reference, the retained binding, the retained actor or the accepted event, and has none
+    now. An idempotency key is not a credential: an operator request is keyed by a hash of
+    the submitting person, so another person cannot reconcile or replay it.
+  - Unchanged: `printing_device_command` (control history) and `printing_deletion` (deletion
+    history) require `printing_admin`. No table write for anybody. Every action on a job, a
+    printer or a station (retry, cancel, approve, revoke, delete, enroll, ...) requires
+    `printing_admin` as before, and the HTTP routes are unchanged: the operator routes still
+    reconcile only the caller's own request. The Printing app entry in the navigation stays
+    an administrator's; an operator reaches the jobs through table reads.
+  - This reverses a property two tests asserted ("an operator cannot enumerate jobs").
+- **The Remove actions are retired; Delete is the one way to take a record away.** RC.3
+  added Delete, which keeps the job history with its names and records who deleted what.
+  Removed from the screens and the metadata:
+  - process **Remove print station** (`printingRemoveDevices`) and its control action
+    `PrintingDeviceProcesses.Action.REMOVE`;
+  - process **Remove printers** (`printingRemoveSelectedPrinters`).
+  What stays:
+  - every HTTP and agent route. No route ever called a Remove process, and no print client
+    calls a remove, unshare or revoke route. `POST .../admin/devices/{deviceId}/actions` with
+    `REVOKE` still requires and runs `printingRevokeDevices`, as it always resolved.
+  - **Revoke print station access**, **Delete print stations**, **Delete printers**.
+  - `PrintingService.removePrinter` and `removeDevice`, as service methods for a host that
+    calls them; nothing in this library does.
+  - records archived earlier: `removed_at` keeps them out of the operator catalog, claims,
+    the `PRINTERS` frame and the selectors; a queue shared again comes back awaiting
+    approval; retention cleanup still purges archived records that no job references; an
+    archived record can be deleted.
+- **Refusals say what happened and what to do, and name no framework.** Statuses, error
+  codes and JSON field names are unchanged; only sentences changed.
+  - Permission checks (shown on screens and by the table and process API):
+    "Printing administrator permission is required" is now "You are signed in to this
+    application, but your account is not allowed to manage print stations. Ask an
+    administrator to give you the printing administrator role."; the operator and delete
+    checks read the same way ("... not allowed to use printing ... the printing operator
+    role", "... not allowed to delete print stations and printers ..."). A caller with no
+    session is told to sign in. "The current session cannot manage this printing tenant" is
+    now "... your account is not set up for printing in this organization. Ask an
+    administrator to give your account printing access for your organization."
+  - Native routes (`/qqq/v1/qbit/printing/...`), every `403`: the `error` and `message`
+    text was "User or device is not authorized". It is now "You are signed in, but your
+    account or this print station is not allowed to do this. Ask an administrator to check
+    that you have the printing administrator role and that this print station still has
+    access." on the station and administration routes, and "You are signed in, but your
+    account is not allowed to print here. Ask an administrator to check that you have the
+    printing operator role and that the printer is approved." on the three operator routes.
+    One sentence per route family still covers every reason, so the answer does not say
+    which check failed. Status `403` and code `PERMISSION_DENIED` are unchanged.
+  - Legacy routes (`/printing/v1/...`, code `PRINTING_403` unchanged): "Enrollment requires
+    native QQQ authentication" is now "This server enrolls a print station only for a
+    signed-in person. Sign in from the print client, then enroll again."; "Printing
+    administrator permission required" is now "Your account is not allowed to manage print
+    stations. Ask an administrator to give you the printing administrator role."
+  - A control action started without a signed-in person: "Sign in with an authorized QQQ
+    user before controlling a print station" is now "Sign in to this application to control
+    a print station."
+  - OpenAPI descriptions: "Requires the current QQQ user session, ..." is "Requires a
+    signed-in user session, ..."; the `401` response is described as "Sign-in required".
+- **`PrintingQBitConfig.withProductName(name)`**, optional. The name the host's users know
+  the application by replaces "this application" in the sentences above that say "signed in
+  to ...". It is used nowhere else; null or blank keeps the neutral words.
+
+Upgrade notes for a host:
+
+- **Permissions.** Nothing to grant. Everyone who already holds `printing_operator` can read
+  the tenant's print jobs after the upgrade; a host for which that is too wide adds a record
+  lock to `printing_job` or withholds the permission. Role documents that say an operator
+  cannot read job history need the new sentence.
+- **Removed processes.** `printingRemoveDevices` and `printingRemoveSelectedPrinters` no
+  longer exist. Delete them from help entries, reviewed or allow-listed process lists, role
+  and permission documents, saved links, and tests that enumerate the Printing processes.
+  A request to run either fails: the process does not exist.
+- **Message texts.** A host test or help page that quotes one of the old sentences needs the
+  new one. Code that reads the status or the code needs no change.
+- **Optional.** Call `withProductName("...")` with the name on your sign-in page.
+
+Tests added: an operator queries, gets, counts and groups the jobs of its tenant and never
+another tenant's; the job row has no document, binding or credential field (a new field
+fails the test until it is reviewed); an operator is refused control and deletion history,
+every table write and every administrator action; a person with neither permission is
+refused every read and write on every printing table; neither Remove process is registered
+and each control wire value belongs to one action; each new sentence, the host's name in
+it, and the unchanged status, code and field names of a refused HTTP request.
 
 ## 1.1.2
 

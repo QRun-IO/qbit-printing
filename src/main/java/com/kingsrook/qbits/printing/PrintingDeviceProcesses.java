@@ -56,7 +56,7 @@ import org.json.JSONObject;
 
 
 /*******************************************************************************
- ** Native administration controls use the caller's QQQ session and selected rows.
+ ** Native administration controls use the caller's session and selected rows.
  ** Review is read-only; durable service requests execute only in the load step.
  *******************************************************************************/
 public final class PrintingDeviceProcesses
@@ -82,9 +82,6 @@ public final class PrintingDeviceProcesses
          "Connected agents will be asked to resume normal traffic. An offline computer cannot be reached immediately."),
       REVOKE("printingRevokeDevices", "Revoke " + PrintingNames.STATION_LOWER + " access", "REVOKE", true, false,
          "Access will be revoked permanently. The old credential cannot be restored; local re-enrollment is required."),
-      REMOVE("printingRemoveDevices", "Remove " + PrintingNames.STATION_LOWER, "REVOKE", true, false,
-         "Access will be revoked permanently and the " + PrintingNames.STATION_LOWER + " and its " + PrintingNames.PRINTERS_LOWER + " will be hidden from the printing views; the records stay, marked removed. Job history is kept. A removed "
-            + PrintingNames.STATION_LOWER + " cannot be restored; a new enrollment creates a new " + PrintingNames.STATION_LOWER + ". To take the record out of the list as well, use " + PrintingDeleteProcesses.DEVICES_LABEL + "."),
       REFRESH("printingRefreshDevices", "Refresh printer inventory", "REFRESH_INVENTORY", false, false,
          "A bounded refresh request will wait for a compatible agent. Acceptance does not mean it has executed."),
       CLEAR("printingClearDeviceQueues", "Cancel queued jobs", "CLEAR_QUEUE", true, false,
@@ -183,7 +180,7 @@ public final class PrintingDeviceProcesses
       if(QContext.getQSession() == null || QContext.getQSession().getUser() == null
          || QContext.getQSession().getUser().getIdReference() == null || QContext.getQSession().getUser().getIdReference().isBlank())
       {
-         throw new QException("Sign in with an authorized QQQ user before controlling a " + PrintingNames.STATION_LOWER);
+         throw new QException(PrintingMessages.notAllowed(false, "control a " + PrintingNames.STATION_LOWER, PrintingMessages.ADMIN_GRANT));
       }
       return QContext.getQSession().getUser().getIdReference();
    }
@@ -329,17 +326,7 @@ public final class PrintingDeviceProcesses
             }
             try
             {
-               String status;
-               if(action == Action.REMOVE)
-               {
-                  // Removal reuses the REVOKE control for the credential; an already revoked device only needs archiving.
-                  status = current.getValueString("revoked_at") == null ? PrintingControlAuthorization.deviceAction(deviceId, request).getString("status") : "SUCCEEDED";
-                  PrintingProcesses.currentService().removeDevice(deviceId);
-               }
-               else
-               {
-                  status = PrintingControlAuthorization.deviceAction(deviceId, request).getString("status");
-               }
+               String status = PrintingControlAuthorization.deviceAction(deviceId, request).getString("status");
                ProcessSummaryLine summary = "PENDING".equals(status) ? pending : ("SUCCEEDED".equals(status) ? applied : unresolved);
                summary.incrementCountAndAddPrimaryKey(current.getValue("id"));
                output.getRecords().add(current);

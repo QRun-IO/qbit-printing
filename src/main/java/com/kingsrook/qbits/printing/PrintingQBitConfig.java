@@ -38,6 +38,30 @@ public class PrintingQBitConfig implements QBitConfig
    private @Nullable String schedulerName;
    private @Nullable String facilityPossibleValueSourceName;
    private transient @Nullable RetainedPrintSourceAuthority retainedSourceAuthority;
+   private String productName = PrintingMessages.DEFAULT_PRODUCT_NAME;
+
+
+
+   /***************************************************************************
+    ** Optional: what the host's users call the application they are signed in
+    ** to. It is used only in sentences a person reads (a refusal says "You are
+    ** signed in to <name>, but ..."); null or blank keeps the neutral default.
+    ***************************************************************************/
+   public PrintingQBitConfig withProductName(@Nullable String value)
+   {
+      productName = value == null || value.isBlank() ? PrintingMessages.DEFAULT_PRODUCT_NAME : value.strip();
+      return this;
+   }
+
+
+
+   /***************************************************************************
+    ** The host's display name, or "this application" when it supplied none.
+    ***************************************************************************/
+   public String getProductName()
+   {
+      return productName;
+   }
 
 
 

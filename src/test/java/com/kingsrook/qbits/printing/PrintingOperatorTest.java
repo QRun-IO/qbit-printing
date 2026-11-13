@@ -82,20 +82,27 @@ class PrintingOperatorTest
 
 
    /***************************************************************************
-    ** Operators can submit and reconcile their own request, never manage devices.
+    ** Operators can submit and reconcile their own request, never manage devices
+    ** or reconcile another person's request. They read the tenant's print jobs
+    ** (read only; PrintingOperatorReadTest), which does not let them read the
+    ** control history.
     ***************************************************************************/
    @Test
-   void operatorSubmitsWithoutAdminAndCannotEnumerateJobsOrOtherActors() throws Exception
+   void operatorSubmitsWithoutAdminAndCannotManageOrReconcileOtherActors() throws Exception
    {
       var f = PrintingProcessesTest.fixture();
       QContext.getQSession().setPermissions(Set.of("printing_operator"));
       assertEquals(2, PrintingOperatorAuthorization.catalog(50, null).getJSONArray("printers").length());
       assertThrows(QException.class, () -> PrintingControlAuthorization.principal());
-      QueryInput denied = new QueryInput().withTableName(PrintingTables.JOB);
-      denied.setPermissionEnforcement(PermissionEnforcement.ENFORCE);
-      assertThrows(QException.class, () -> new QueryAction().execute(denied));
+      QueryInput history = new QueryInput().withTableName(PrintingTables.COMMAND);
+      history.setPermissionEnforcement(PermissionEnforcement.ENFORCE);
+      assertThrows(QException.class, () -> new QueryAction().execute(history));
+      QueryInput jobs = new QueryInput().withTableName(PrintingTables.JOB);
+      jobs.setPermissionEnforcement(PermissionEnforcement.ENFORCE);
+      assertEquals(0, new QueryAction().execute(jobs).getRecords().size());
       JSONObject request = request(f.printerId(), "echo:scan-1");
       JSONObject accepted = PrintingOperatorAuthorization.submit(request);
+      assertEquals(List.of(accepted.getString("jobId")), new QueryAction().execute(jobs).getRecords().stream().map(row -> row.getValueString("id")).toList());
       assertEquals(accepted.getString("jobId"), PrintingOperatorAuthorization.submit(request).getString("jobId"));
       assertEquals(accepted.getString("jobId"), PrintingOperatorAuthorization.observe("echo:scan-1").getString("jobId"));
       assertTrue(PrintingOperatorAuthorization.submit(request(f.printerId(), "x".repeat(128))).has("jobId"));

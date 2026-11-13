@@ -197,7 +197,7 @@ public final class PrintingRealtimeRoutes implements QJavalinRouteProviderInterf
          || ((context.cookie("sessionUUID") == null || context.cookie("sessionUUID").isBlank()) && (context.cookie("sessionId") == null || context.cookie("sessionId").isBlank()))
          || context.header("Authorization") != null || context.header("x-api-key") != null || context.header("X-QQQ-In-Process-Session") != null)
       {
-         throw new PrintingException(403, "A standard QQQ session and the printing subprotocol are required");
+         throw new PrintingException(403, "A signed-in session cookie and the printing subprotocol are required");
       }
       URI request = URI.create(context.url());
       URI origin = URI.create(java.util.Objects.toString(context.header("Origin"), ""));
