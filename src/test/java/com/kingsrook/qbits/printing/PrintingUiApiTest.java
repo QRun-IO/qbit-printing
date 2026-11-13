@@ -76,7 +76,7 @@ class PrintingUiApiTest
    }
 
 
-   /** Device proof cannot authorize native routes without a current authenticated QQQ user. */
+   /** Device proof cannot authorize native routes without a current authenticated user; a refusal keeps its status and JSON field and reads as a plain sentence. */
    @Test
    void actualTableAuthHttpRequiresExplicitBindingAndPreservesBinaryContent() throws Exception
    {
@@ -118,7 +118,11 @@ class PrintingUiApiTest
          assertEquals("operator", session.getString("principalId"));
          assertEquals("demo", session.getString("tenantId"));
          assertFalse(session.has("deviceId"));
-         assertEquals(403, send(client, base, prefix + "/device/jobs/claim", "POST", new JSONObject(), cookie, device, proof).statusCode());
+         JSONObject refused = json(send(client, base, prefix + "/device/jobs/claim", "POST", new JSONObject(), cookie, device, proof), 403);
+         assertEquals(Set.of("traceId", "code", "error", "message"), refused.keySet());
+         assertEquals("PERMISSION_DENIED", refused.getString("code"));
+         assertEquals(PrintingMessages.HTTP_STATION_REFUSED, refused.getString("error"));
+         assertEquals(PrintingMessages.HTTP_STATION_REFUSED, refused.getString("message"));
          assertEquals(403, send(client, base, prefix + "/device/bind", "POST", new JSONObject(), cookie, device, "wrong").statusCode());
          json(send(client, base, prefix + "/device/bind", "POST", new JSONObject(), cookie, device, proof), 200);
          JSONObject codeForNative = service.createEnrollment("default", "Native-only code").put("deviceName", "Native-only code").put("agentVersion", "test");
@@ -128,6 +132,10 @@ class PrintingUiApiTest
             () -> assertEquals(401, legacy(client, base, "/device/jobs/queued", "GET", null, proof).statusCode()),
             () -> assertEquals(401, legacy(client, base, "/device/control/poll", "POST", new JSONObject(), proof).statusCode()),
             () -> assertEquals(403, legacy(client, base, "/enroll", "POST", codeForNative, null).statusCode()));
+         JSONObject legacyRefused = json(legacy(client, base, "/enroll", "POST", codeForNative, null), 403);
+         assertEquals(Set.of("code", "message"), legacyRefused.keySet());
+         assertEquals("PRINTING_403", legacyRefused.getString("code"));
+         assertEquals(PrintingMessages.HTTP_ENROLL_NEEDS_SIGN_IN, legacyRefused.getString("message"));
          assertEquals("QUEUED", service.getJob(job).getString("status"));
          assertEquals("default", service.enrollmentFacility(codeForNative.getString("enrollmentCode")));
          JSONObject nativeOnly = json(send(client, base, prefix + "/devices/enroll", "POST", codeForNative, cookie, null, null), 200);

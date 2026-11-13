@@ -6,7 +6,9 @@ routes. It is disabled until the host supplies
 `PrintingQBitConfig.withRetainedSourceAuthority`. Current `printing_operator`
 (or administrator) authority and native tenant/device/printer record checks
 remain mandatory. Submission also requires the shared `printingSubmit` process
-permission. This grants no device management or generic job-history access.
+permission. The facade grants no device management. Reading print jobs is the
+table's own read rule: since 1.2.0 a holder of `printing_operator` reads the
+tenant's job rows, which carry no retained binding, actor or accepted event.
 
 ## Public contract
 

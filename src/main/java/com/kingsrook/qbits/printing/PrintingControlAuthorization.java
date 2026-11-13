@@ -133,7 +133,7 @@ public final class PrintingControlAuthorization
       PrintingDeviceProcesses.Action selected = null;
       for(PrintingDeviceProcesses.Action action : PrintingDeviceProcesses.Action.values())
       {
-         // The first action owning a wire value is its control process; Remove device reuses REVOKE's wire without owning it.
+         // Each wire value belongs to exactly one action, and that action's process is the permission the request needs.
          if(selected == null && action.wire.equals(request.optString("action")))
          {
             selected = action;

@@ -459,8 +459,9 @@ class PrintingDeleteTest
 
    /***************************************************************************
     ** A grouped read is a read: it is allowed to whoever may query the table and
-    ** refused to whoever may not, and an export is treated the same way. Writes
-    ** stay refused for everybody.
+    ** refused to whoever may not, and an export is treated the same way. An
+    ** operator may query print jobs, so may group and export them, and may not
+    ** read the control history. Writes stay refused for everybody.
     ***************************************************************************/
    @Test
    void aggregateIsAllowedToAReaderAndRefusedWithoutTheReadPermission() throws Exception
@@ -486,13 +487,20 @@ class PrintingDeleteTest
 
       QContext.getQSession().setPermissions(new java.util.HashSet<>(Set.of("printing_operator")));
       assertEquals(1, new AggregateAction().execute(enforced(new AggregateInput(PrintingTables.PRINTER).withAggregate(count).withGroupBy(new GroupBy(QFieldType.STRING, "status")))).getResults().size());
-      assertThrows(QPermissionDeniedException.class, () -> new AggregateAction().execute(enforced(new AggregateInput(PrintingTables.JOB).withAggregate(count).withGroupBy(new GroupBy(QFieldType.STRING, "format")))));
-      assertEquals("Printing administrator permission is required", assertThrows(QPermissionDeniedException.class, () -> checker.checkPermissionsThrowing(new AggregateInput(PrintingTables.JOB), jobs)).getMessage());
+      List<AggregateResult> operatorsByFormat = new AggregateAction().execute(enforced(new AggregateInput(PrintingTables.JOB).withAggregate(count).withGroupBy(new GroupBy(QFieldType.STRING, "format")))).getResults();
+      assertEquals("2", String.valueOf(operatorsByFormat.getFirst().getAggregateValue(count)));
+      checker.checkPermissionsThrowing(new ExportInput(), jobs);
+      var commands = fixture.instance().getTable(PrintingTables.COMMAND);
+      assertThrows(QPermissionDeniedException.class, () -> new AggregateAction().execute(enforced(new AggregateInput(PrintingTables.COMMAND).withAggregate(count))));
+      assertEquals("You are signed in to this application, but your account is not allowed to manage print stations. Ask an administrator to give you the printing administrator role.",
+         assertThrows(QPermissionDeniedException.class, () -> checker.checkPermissionsThrowing(new AggregateInput(PrintingTables.COMMAND), commands)).getMessage());
+      assertEquals("Use the printing management service to change operational state", assertThrows(QPermissionDeniedException.class, () -> checker.checkPermissionsThrowing(new UpdateInput(PrintingTables.JOB), jobs)).getMessage());
 
       QContext.getQSession().setPermissions(new java.util.HashSet<>());
       assertThrows(QPermissionDeniedException.class, () -> new AggregateAction().execute(enforced(new AggregateInput(PrintingTables.JOB).withAggregate(count).withGroupBy(new GroupBy(QFieldType.STRING, "format")))));
       assertThrows(QPermissionDeniedException.class, () -> new AggregateAction().execute(enforced(new AggregateInput(PrintingTables.PRINTER).withAggregate(count).withGroupBy(new GroupBy(QFieldType.STRING, "status")))));
-      assertEquals("Printing operator permission is required", assertThrows(QPermissionDeniedException.class, () -> checker.checkPermissionsThrowing(new AggregateInput(PrintingTables.PRINTER), printers)).getMessage());
+      assertEquals("You are signed in to this application, but your account is not allowed to use printing. Ask an administrator to give you the printing operator role.",
+         assertThrows(QPermissionDeniedException.class, () -> checker.checkPermissionsThrowing(new AggregateInput(PrintingTables.PRINTER), printers)).getMessage());
       assertThrows(QPermissionDeniedException.class, () -> checker.checkPermissionsThrowing(new ExportInput(), jobs));
    }
 

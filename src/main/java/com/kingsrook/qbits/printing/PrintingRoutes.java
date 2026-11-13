@@ -108,7 +108,7 @@ public class PrintingRoutes implements QJavalinRouteProviderInterface
       {
          if(legacyEnrollment != LegacyEnrollment.ENABLED)
          {
-            throw new PrintingException(403, "Enrollment requires native QQQ authentication");
+            throw new PrintingException(403, PrintingMessages.HTTP_ENROLL_NEEDS_SIGN_IN);
          }
          return service.enroll(body(context));
       }));
@@ -205,7 +205,7 @@ public class PrintingRoutes implements QJavalinRouteProviderInterface
    {
       if(!administrator.test(context))
       {
-         throw new PrintingException(403, "Printing administrator permission required");
+         throw new PrintingException(403, PrintingMessages.HTTP_ADMIN_REFUSED);
       }
    }
 

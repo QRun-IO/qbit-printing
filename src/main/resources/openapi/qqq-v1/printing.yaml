@@ -761,9 +761,9 @@ openapi: "3.0.3"
 paths:
   /qqq/v1/qbit/printing/session:
     get:
-      description: "Requires the current QQQ user session, printing_admin permission\
-        \ and native record access. Device operations additionally require secondary\
-        \ device headers bound to this principal. No primary device-bearer authentication."
+      description: "Requires a signed-in user session, printing_admin permission and\
+        \ native record access. Device operations additionally require secondary device\
+        \ headers bound to this principal. No primary device-bearer authentication."
       operationId: "printingSession"
       parameters:
       - in: "header"
@@ -791,7 +791,7 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/BasicErrorResponseV1"
-          description: "Native QQQ sign-in required"
+          description: "Sign-in required"
         403:
           content:
             application/json:
@@ -842,9 +842,9 @@ paths:
       - "printing"
   /qqq/v1/qbit/printing/device/bind:
     post:
-      description: "Requires the current QQQ user session, printing_admin permission\
-        \ and native record access. Device operations additionally require secondary\
-        \ device headers bound to this principal. No primary device-bearer authentication."
+      description: "Requires a signed-in user session, printing_admin permission and\
+        \ native record access. Device operations additionally require secondary device\
+        \ headers bound to this principal. No primary device-bearer authentication."
       operationId: "printingBind"
       parameters:
       - in: "header"
@@ -878,7 +878,7 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/BasicErrorResponseV1"
-          description: "Native QQQ sign-in required"
+          description: "Sign-in required"
         403:
           content:
             application/json:
@@ -929,9 +929,9 @@ paths:
       - "printing"
   /qqq/v1/qbit/printing/devices/enroll:
     post:
-      description: "Requires the current QQQ user session, printing_admin permission\
-        \ and native record access. Device operations additionally require secondary\
-        \ device headers bound to this principal. No primary device-bearer authentication."
+      description: "Requires a signed-in user session, printing_admin permission and\
+        \ native record access. Device operations additionally require secondary device\
+        \ headers bound to this principal. No primary device-bearer authentication."
       operationId: "printingEnroll"
       requestBody:
         content:
@@ -951,7 +951,7 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/BasicErrorResponseV1"
-          description: "Native QQQ sign-in required"
+          description: "Sign-in required"
         403:
           content:
             application/json:
@@ -1002,9 +1002,9 @@ paths:
       - "printing"
   /qqq/v1/qbit/printing/device/heartbeat:
     post:
-      description: "Requires the current QQQ user session, printing_admin permission\
-        \ and native record access. Device operations additionally require secondary\
-        \ device headers bound to this principal. No primary device-bearer authentication."
+      description: "Requires a signed-in user session, printing_admin permission and\
+        \ native record access. Device operations additionally require secondary device\
+        \ headers bound to this principal. No primary device-bearer authentication."
       operationId: "printingHeartbeat"
       parameters:
       - in: "header"
@@ -1038,7 +1038,7 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/BasicErrorResponseV1"
-          description: "Native QQQ sign-in required"
+          description: "Sign-in required"
         403:
           content:
             application/json:
@@ -1089,9 +1089,9 @@ paths:
       - "printing"
   /qqq/v1/qbit/printing/device/printers:
     put:
-      description: "Requires the current QQQ user session, printing_admin permission\
-        \ and native record access. Device operations additionally require secondary\
-        \ device headers bound to this principal. No primary device-bearer authentication."
+      description: "Requires a signed-in user session, printing_admin permission and\
+        \ native record access. Device operations additionally require secondary device\
+        \ headers bound to this principal. No primary device-bearer authentication."
       operationId: "printingInventory"
       parameters:
       - in: "header"
@@ -1125,7 +1125,7 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/BasicErrorResponseV1"
-          description: "Native QQQ sign-in required"
+          description: "Sign-in required"
         403:
           content:
             application/json:
@@ -1176,9 +1176,9 @@ paths:
       - "printing"
   /qqq/v1/qbit/printing/device/jobs/claim:
     post:
-      description: "Requires the current QQQ user session, printing_admin permission\
-        \ and native record access. Device operations additionally require secondary\
-        \ device headers bound to this principal. No primary device-bearer authentication."
+      description: "Requires a signed-in user session, printing_admin permission and\
+        \ native record access. Device operations additionally require secondary device\
+        \ headers bound to this principal. No primary device-bearer authentication."
       operationId: "printingClaim"
       parameters:
       - in: "header"
@@ -1212,7 +1212,7 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/BasicErrorResponseV1"
-          description: "Native QQQ sign-in required"
+          description: "Sign-in required"
         403:
           content:
             application/json:
@@ -1263,9 +1263,9 @@ paths:
       - "printing"
   /qqq/v1/qbit/printing/device/jobs/queued:
     get:
-      description: "Requires the current QQQ user session, printing_admin permission\
-        \ and native record access. Device operations additionally require secondary\
-        \ device headers bound to this principal. No primary device-bearer authentication."
+      description: "Requires a signed-in user session, printing_admin permission and\
+        \ native record access. Device operations additionally require secondary device\
+        \ headers bound to this principal. No primary device-bearer authentication."
       operationId: "printingQueued"
       parameters:
       - in: "header"
@@ -1293,7 +1293,7 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/BasicErrorResponseV1"
-          description: "Native QQQ sign-in required"
+          description: "Sign-in required"
         403:
           content:
             application/json:
@@ -1344,9 +1344,9 @@ paths:
       - "printing"
   /qqq/v1/qbit/printing/device/jobs/{jobId}/content:
     get:
-      description: "Requires the current QQQ user session, printing_admin permission\
-        \ and native record access. Device operations additionally require secondary\
-        \ device headers bound to this principal. No primary device-bearer authentication."
+      description: "Requires a signed-in user session, printing_admin permission and\
+        \ native record access. Device operations additionally require secondary device\
+        \ headers bound to this principal. No primary device-bearer authentication."
       operationId: "printingContent"
       parameters:
       - in: "header"
@@ -1380,7 +1380,7 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/BasicErrorResponseV1"
-          description: "Native QQQ sign-in required"
+          description: "Sign-in required"
         403:
           content:
             application/json:
@@ -1432,9 +1432,9 @@ paths:
       - "printing"
   /qqq/v1/qbit/printing/device/jobs/{jobId}/events:
     post:
-      description: "Requires the current QQQ user session, printing_admin permission\
-        \ and native record access. Device operations additionally require secondary\
-        \ device headers bound to this principal. No primary device-bearer authentication."
+      description: "Requires a signed-in user session, printing_admin permission and\
+        \ native record access. Device operations additionally require secondary device\
+        \ headers bound to this principal. No primary device-bearer authentication."
       operationId: "printingEvent"
       parameters:
       - in: "header"
@@ -1474,7 +1474,7 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/BasicErrorResponseV1"
-          description: "Native QQQ sign-in required"
+          description: "Sign-in required"
         403:
           content:
             application/json:
@@ -1525,9 +1525,9 @@ paths:
       - "printing"
   /qqq/v1/qbit/printing/device/test-print:
     post:
-      description: "Requires the current QQQ user session, printing_admin permission\
-        \ and native record access. Device operations additionally require secondary\
-        \ device headers bound to this principal. No primary device-bearer authentication."
+      description: "Requires a signed-in user session, printing_admin permission and\
+        \ native record access. Device operations additionally require secondary device\
+        \ headers bound to this principal. No primary device-bearer authentication."
       operationId: "printingTest"
       parameters:
       - in: "header"
@@ -1561,7 +1561,7 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/BasicErrorResponseV1"
-          description: "Native QQQ sign-in required"
+          description: "Sign-in required"
         403:
           content:
             application/json:
@@ -1612,9 +1612,9 @@ paths:
       - "printing"
   /qqq/v1/qbit/printing/device/jobs/{jobId}/retry:
     post:
-      description: "Requires the current QQQ user session, printing_admin permission\
-        \ and native record access. Device operations additionally require secondary\
-        \ device headers bound to this principal. No primary device-bearer authentication."
+      description: "Requires a signed-in user session, printing_admin permission and\
+        \ native record access. Device operations additionally require secondary device\
+        \ headers bound to this principal. No primary device-bearer authentication."
       operationId: "printingRetry"
       parameters:
       - in: "header"
@@ -1654,7 +1654,7 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/BasicErrorResponseV1"
-          description: "Native QQQ sign-in required"
+          description: "Sign-in required"
         403:
           content:
             application/json:
@@ -1705,9 +1705,9 @@ paths:
       - "printing"
   /qqq/v1/qbit/printing/device/jobs/{jobId}/cancel:
     post:
-      description: "Requires the current QQQ user session, printing_admin permission\
-        \ and native record access. Device operations additionally require secondary\
-        \ device headers bound to this principal. No primary device-bearer authentication."
+      description: "Requires a signed-in user session, printing_admin permission and\
+        \ native record access. Device operations additionally require secondary device\
+        \ headers bound to this principal. No primary device-bearer authentication."
       operationId: "printingCancel"
       parameters:
       - in: "header"
@@ -1747,7 +1747,7 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/BasicErrorResponseV1"
-          description: "Native QQQ sign-in required"
+          description: "Sign-in required"
         403:
           content:
             application/json:
@@ -1798,9 +1798,9 @@ paths:
       - "printing"
   /qqq/v1/qbit/printing/device/control/poll:
     post:
-      description: "Requires the current QQQ user session, printing_admin permission\
-        \ and native record access. Device operations additionally require secondary\
-        \ device headers bound to this principal. No primary device-bearer authentication."
+      description: "Requires a signed-in user session, printing_admin permission and\
+        \ native record access. Device operations additionally require secondary device\
+        \ headers bound to this principal. No primary device-bearer authentication."
       operationId: "printingPoll"
       parameters:
       - in: "header"
@@ -1834,7 +1834,7 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/BasicErrorResponseV1"
-          description: "Native QQQ sign-in required"
+          description: "Sign-in required"
         403:
           content:
             application/json:
@@ -1885,9 +1885,9 @@ paths:
       - "printing"
   /qqq/v1/qbit/printing/device/control/commands/{commandId}/receipt:
     post:
-      description: "Requires the current QQQ user session, printing_admin permission\
-        \ and native record access. Device operations additionally require secondary\
-        \ device headers bound to this principal. No primary device-bearer authentication."
+      description: "Requires a signed-in user session, printing_admin permission and\
+        \ native record access. Device operations additionally require secondary device\
+        \ headers bound to this principal. No primary device-bearer authentication."
       operationId: "printingReceipt"
       parameters:
       - in: "header"
@@ -1927,7 +1927,7 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/BasicErrorResponseV1"
-          description: "Native QQQ sign-in required"
+          description: "Sign-in required"
         403:
           content:
             application/json:
@@ -1978,9 +1978,9 @@ paths:
       - "printing"
   /qqq/v1/qbit/printing/admin/devices/{deviceId}/actions:
     post:
-      description: "Requires the current QQQ user session, printing_admin permission\
-        \ and native record access. Device operations additionally require secondary\
-        \ device headers bound to this principal. No primary device-bearer authentication."
+      description: "Requires a signed-in user session, printing_admin permission and\
+        \ native record access. Device operations additionally require secondary device\
+        \ headers bound to this principal. No primary device-bearer authentication."
       operationId: "printingAction"
       parameters:
       - in: "path"
@@ -2007,7 +2007,7 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/BasicErrorResponseV1"
-          description: "Native QQQ sign-in required"
+          description: "Sign-in required"
         403:
           content:
             application/json:
@@ -2058,9 +2058,9 @@ paths:
       - "printing"
   /qqq/v1/qbit/printing/admin/devices/{deviceId}/commands:
     get:
-      description: "Requires the current QQQ user session, printing_admin permission\
-        \ and native record access. Device operations additionally require secondary\
-        \ device headers bound to this principal. No primary device-bearer authentication."
+      description: "Requires a signed-in user session, printing_admin permission and\
+        \ native record access. Device operations additionally require secondary device\
+        \ headers bound to this principal. No primary device-bearer authentication."
       operationId: "printingCommands"
       parameters:
       - in: "path"
@@ -2091,7 +2091,7 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/BasicErrorResponseV1"
-          description: "Native QQQ sign-in required"
+          description: "Sign-in required"
         403:
           content:
             application/json:
@@ -2142,9 +2142,9 @@ paths:
       - "printing"
   /qqq/v1/qbit/printing/admin/devices/{deviceId}/commands/{commandId}:
     get:
-      description: "Requires the current QQQ user session, printing_admin permission\
-        \ and native record access. Device operations additionally require secondary\
-        \ device headers bound to this principal. No primary device-bearer authentication."
+      description: "Requires a signed-in user session, printing_admin permission and\
+        \ native record access. Device operations additionally require secondary device\
+        \ headers bound to this principal. No primary device-bearer authentication."
       operationId: "printingCommand"
       parameters:
       - in: "path"
@@ -2171,7 +2171,7 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/BasicErrorResponseV1"
-          description: "Native QQQ sign-in required"
+          description: "Sign-in required"
         403:
           content:
             application/json:
@@ -2222,7 +2222,7 @@ paths:
       - "printing"
   /qqq/v1/qbit/printing/operator/printers:
     get:
-      description: "Requires the current QQQ user session, printing_operator or printing_admin,\
+      description: "Requires a signed-in user session, printing_operator or printing_admin,\
         \ current tenant and native destination record access. Submissions additionally\
         \ require printingSubmit process and credential/channel write authority."
       operationId: "printingOperatorCatalog"
@@ -2249,7 +2249,7 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/BasicErrorResponseV1"
-          description: "Native QQQ sign-in required"
+          description: "Sign-in required"
         403:
           content:
             application/json:
@@ -2300,7 +2300,7 @@ paths:
       - "printing"
   /qqq/v1/qbit/printing/operator/jobs:
     post:
-      description: "Requires the current QQQ user session, printing_operator or printing_admin,\
+      description: "Requires a signed-in user session, printing_operator or printing_admin,\
         \ current tenant and native destination record access. Submissions additionally\
         \ require printingSubmit process and credential/channel write authority."
       operationId: "printingOperatorSubmit"
@@ -2322,7 +2322,7 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/BasicErrorResponseV1"
-          description: "Native QQQ sign-in required"
+          description: "Sign-in required"
         403:
           content:
             application/json:
@@ -2373,7 +2373,7 @@ paths:
       - "printing"
   /qqq/v1/qbit/printing/operator/requests/{requestId}:
     get:
-      description: "Requires the current QQQ user session, printing_operator or printing_admin,\
+      description: "Requires a signed-in user session, printing_operator or printing_admin,\
         \ current tenant and native destination record access. Submissions additionally\
         \ require printingSubmit process and credential/channel write authority."
       operationId: "printingOperatorRequest"
@@ -2396,7 +2396,7 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/BasicErrorResponseV1"
-          description: "Native QQQ sign-in required"
+          description: "Sign-in required"
         403:
           content:
             application/json:

@@ -58,7 +58,7 @@ public class PrintingDeletePermission extends UseOtherPermissionNameCustomPermis
    {
       if(QContext.getQSession() == null || !QContext.getQSession().hasPermission(NAME) || !QContext.getQSession().hasPermission("printing_admin"))
       {
-         throw new QPermissionDeniedException("Permission to delete print stations and printers is required");
+         throw new QPermissionDeniedException(PrintingMessages.notAllowed(QContext.getQSession() != null, PrintingMessages.DELETE, PrintingMessages.DELETE_GRANT));
       }
    }
 }

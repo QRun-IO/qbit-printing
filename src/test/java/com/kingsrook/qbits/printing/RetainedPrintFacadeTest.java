@@ -42,6 +42,7 @@ import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -458,9 +459,9 @@ class RetainedPrintFacadeTest
       assertThrows(QException.class, () -> facade.observation("intent-1", eventId));
    }
 
-   /** A least-privilege operator can accept its exact source without generic job or management access. */
+   /** A least-privilege operator can accept its exact source without management access; its read of the job row shows no retained binding. */
    @Test
-   void operatorAcceptanceDoesNotGrantQueueEnumeration() throws Exception
+   void operatorAcceptanceGrantsNoManagementAndTheJobRowShowsNoBinding() throws Exception
    {
       var fixture = fixture();
       QContext.init(fixture.instance(), session("operator"));
@@ -472,7 +473,15 @@ class RetainedPrintFacadeTest
          new com.kingsrook.qqq.backend.core.model.actions.processes.RunBackendStepInput(), null));
       var query = new com.kingsrook.qqq.backend.core.model.actions.tables.query.QueryInput().withTableName(PrintingTables.JOB);
       query.setPermissionEnforcement(com.kingsrook.qqq.backend.core.actions.permissions.PermissionEnforcement.ENFORCE);
-      assertThrows(QException.class, () -> new com.kingsrook.qqq.backend.core.actions.tables.QueryAction().execute(query));
+      var rows = new com.kingsrook.qqq.backend.core.actions.tables.QueryAction().execute(query).getRecords();
+      assertEquals(1, rows.size());
+      for(String withheld : List.of("retained_binding_json", "retained_actor_id", "accepted_event_id", "content_base64", "content_reference", "content_storage_table", "content_binding"))
+      {
+         assertFalse(rows.getFirst().getValues().containsKey(withheld), withheld);
+      }
+      var history = new com.kingsrook.qqq.backend.core.model.actions.tables.query.QueryInput().withTableName(PrintingTables.COMMAND);
+      history.setPermissionEnforcement(com.kingsrook.qqq.backend.core.actions.permissions.PermissionEnforcement.ENFORCE);
+      assertThrows(QException.class, () -> new com.kingsrook.qqq.backend.core.actions.tables.QueryAction().execute(history));
       assertEquals(1, count(fixture, "printing_job"));
    }
 

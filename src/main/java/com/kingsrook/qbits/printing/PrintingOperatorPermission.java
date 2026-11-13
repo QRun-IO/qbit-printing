@@ -30,7 +30,10 @@ import org.jspecify.annotations.Nullable;
 
 
 /*******************************************************************************
- ** Submit permission grants no device management or general job history access.
+ ** The operator grant: submit print jobs and read, without changing anything,
+ ** the print stations, printers and print jobs of the tenant. It grants no
+ ** management of a print station or printer and no read of the control or
+ ** deletion history.
  *******************************************************************************/
 public class PrintingOperatorPermission extends UseOtherPermissionNameCustomPermissionChecker
 {
@@ -51,7 +54,7 @@ public class PrintingOperatorPermission extends UseOtherPermissionNameCustomPerm
    {
       if(QContext.getQSession() == null || (!QContext.getQSession().hasPermission("printing_operator") && !QContext.getQSession().hasPermission("printing_admin")))
       {
-         throw new QPermissionDeniedException("Printing operator permission is required");
+         throw new QPermissionDeniedException(PrintingMessages.notAllowed(QContext.getQSession() != null, PrintingMessages.USE_PRINTING, PrintingMessages.OPERATOR_GRANT));
       }
    }
 }

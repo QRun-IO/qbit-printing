@@ -73,8 +73,8 @@ public abstract class PrintingUiApiSpec extends AbstractJsonEndpointSpec
    {
       return new BasicOperation().withHttpMethod(method).withPath(PrintingUiApi.PREFIX + path)
          .withOperationId("printing" + operation).withShortSummary("Printing " + operation)
-         .withLongDescription(operation.startsWith("Operator") ? "Requires the current QQQ user session, printing_operator or printing_admin, current tenant and native destination record access. Submissions additionally require printingSubmit process and credential/channel write authority."
-            : "Requires the current QQQ user session, printing_admin permission and native record access. Device operations additionally require secondary device headers bound to this principal. No primary device-bearer authentication.");
+         .withLongDescription(operation.startsWith("Operator") ? "Requires a signed-in user session, printing_operator or printing_admin, current tenant and native destination record access. Submissions additionally require printingSubmit process and credential/channel write authority."
+            : "Requires a signed-in user session, printing_admin permission and native record access. Device operations additionally require secondary device headers bound to this principal. No primary device-bearer authentication.");
    }
 
 
@@ -350,7 +350,7 @@ public abstract class PrintingUiApiSpec extends AbstractJsonEndpointSpec
          : cause instanceof QAuthenticationException ? 401 : cause instanceof QPermissionDeniedException ? 403
          : cause instanceof QBadRequestException || cause instanceof org.json.JSONException ? 400 : 500;
       String message = status == 500 ? "The printing operation could not be completed"
-         : status == 401 ? "Sign in to continue" : status == 403 ? "User or device is not authorized" : cause.getMessage();
+         : status == 401 ? "Sign in to continue" : status == 403 ? (operation.startsWith("Operator") ? PrintingMessages.HTTP_OPERATOR_REFUSED : PrintingMessages.HTTP_STATION_REFUSED) : cause.getMessage();
       context.header("Cache-Control", "no-store").contentType("application/json");
       QJavalinUtils.respondWithError(context, org.eclipse.jetty.http.HttpStatus.getCode(status), message);
    }
@@ -361,7 +361,7 @@ public abstract class PrintingUiApiSpec extends AbstractJsonEndpointSpec
    public List<BasicResponse> defineAdditionalBasicResponses()
    {
       return List.of(new BasicResponse(HttpStatus.BAD_REQUEST, "Invalid request", BasicErrorResponseV1.class.getSimpleName()),
-         new BasicResponse(HttpStatus.UNAUTHORIZED, "Native QQQ sign-in required", BasicErrorResponseV1.class.getSimpleName()),
+         new BasicResponse(HttpStatus.UNAUTHORIZED, "Sign-in required", BasicErrorResponseV1.class.getSimpleName()),
          new BasicResponse(HttpStatus.FORBIDDEN, "Permission, device proof or user binding denied", BasicErrorResponseV1.class.getSimpleName()),
          new BasicResponse(HttpStatus.NOT_FOUND, "Record not found", BasicErrorResponseV1.class.getSimpleName()),
          new BasicResponse(HttpStatus.CONFLICT, "State or request conflict", BasicErrorResponseV1.class.getSimpleName()),
