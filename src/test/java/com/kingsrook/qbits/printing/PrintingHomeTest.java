@@ -119,10 +119,12 @@ class PrintingHomeTest
             .put("action", "REFRESH_INVENTORY"), "viewer");
          assertEquals(1, ((StatisticsData) render(instance, "printingHomeControls")).getCount());
          assertTrue(JsonUtils.toJson(render(instance, "printingHomeAttention")).contains("REFRESH_INVENTORY"));
-         try(Connection connection = source.getConnection(); PreparedStatement expired = connection.prepareStatement("UPDATE printing_device_command SET expires_at=? WHERE device_id=?"))
+         try(Connection connection = source.getConnection(); PreparedStatement expired = connection.prepareStatement("UPDATE printing_device_command SET expires_at=?, expires_time=? WHERE device_id=?"))
          {
-            expired.setString(1, java.time.Instant.now().minusSeconds(1).toString());
-            expired.setString(2, device);
+            java.time.Instant past = java.time.Instant.now().minusSeconds(1);
+            expired.setString(1, past.toString());
+            expired.setObject(2, PrintingTimes.column(past));
+            expired.setString(3, device);
             expired.executeUpdate();
          }
          assertEquals(0, ((StatisticsData) render(instance, "printingHomeControls")).getCount());

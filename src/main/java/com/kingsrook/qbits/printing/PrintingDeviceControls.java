@@ -25,6 +25,7 @@ import javax.sql.DataSource;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.time.Instant;
+import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
@@ -201,7 +202,7 @@ final class PrintingDeviceControls
          throw new PrintingException(409, "Control revision capacity reached");
       }
       expire(connection, deviceId);
-      update(connection, "DELETE FROM printing_device_command WHERE id IN (SELECT id FROM printing_device_command WHERE tenant_id=? AND device_id=? AND status<>'PENDING' AND created_at<? AND expires_at<? ORDER BY created_at,id LIMIT 200)", tenant, deviceId, Instant.now().minusSeconds(7 * 86400).toString(), Instant.now().toString());
+      update(connection, "DELETE FROM printing_device_command WHERE id IN (SELECT id FROM printing_device_command WHERE tenant_id=? AND device_id=? AND status<>'PENDING' AND created_time<? AND expires_time<? ORDER BY created_time,id LIMIT 200)", tenant, deviceId, PrintingTimes.column(Instant.now().minusSeconds(7 * 86400)), PrintingTimes.now());
       long history = count(connection, "SELECT COUNT(*) AS n FROM printing_device_command WHERE tenant_id=? AND device_id=?", tenant, deviceId);
       if(history >= 1000 && !"REVOKE".equals(action))
       {
@@ -210,6 +211,7 @@ final class PrintingDeviceControls
       String id = UUID.randomUUID().toString();
       String now = current.toString();
       String expires = current.plusSeconds(900).toString();
+      LocalDateTime stamp = PrintingTimes.column(current);
       String result = null;
       Integer cancelled = null;
       if(REMOTE.contains(action))
@@ -249,13 +251,13 @@ final class PrintingDeviceControls
                throw new PrintingException(409, "The queue changed; review the current authorized jobs before retrying");
             }
          }
-         cancelled = update(connection, "UPDATE printing_job SET status='FAILED',message=? WHERE tenant_id=? AND device_id=? AND status='QUEUED'", PrintingService.CANCELED_BEFORE_DISPATCH, tenant, deviceId);
+         cancelled = update(connection, "UPDATE printing_job SET status='FAILED',message=?,modify_date=? WHERE tenant_id=? AND device_id=? AND status='QUEUED'", PrintingService.CANCELED_BEFORE_DISPATCH, stamp, tenant, deviceId);
          result = "QUEUED_JOBS_CANCELLED";
       }
       else if("REVOKE".equals(action))
       {
-         update(connection, "UPDATE printing_device SET enabled=0,token_hash=?,revoked_at=?,dispatch_paused=1,connection_state='DISCONNECTED',control_revision=? WHERE tenant_id=? AND id=?", UUID.randomUUID().toString(), now, Math.min(9007199254740991L, device.getLong("control_revision") + 1), tenant, deviceId);
-         update(connection, "UPDATE printing_device_command SET status='OUTCOME_UNKNOWN' WHERE tenant_id=? AND device_id=? AND status='PENDING'", tenant, deviceId);
+         update(connection, "UPDATE printing_device SET enabled=0,token_hash=?,revoked_at=?,revoked_time=?,dispatch_paused=1,connection_state='DISCONNECTED',control_revision=?,modify_date=? WHERE tenant_id=? AND id=?", UUID.randomUUID().toString(), now, stamp, Math.min(9007199254740991L, device.getLong("control_revision") + 1), stamp, tenant, deviceId);
+         update(connection, "UPDATE printing_device_command SET status='OUTCOME_UNKNOWN',modify_date=? WHERE tenant_id=? AND device_id=? AND status='PENDING'", stamp, tenant, deviceId);
          result = "CREDENTIAL_REVOKED";
       }
       else
@@ -278,11 +280,11 @@ final class PrintingDeviceControls
          {
             connected = "CONNECTED";
          }
-         update(connection, "UPDATE printing_device SET dispatch_paused=?,connection_state=?,control_revision=control_revision+1 WHERE tenant_id=? AND id=?", paused, connected, tenant, deviceId);
+         update(connection, "UPDATE printing_device SET dispatch_paused=?,connection_state=?,control_revision=control_revision+1,modify_date=? WHERE tenant_id=? AND id=?", paused, connected, stamp, tenant, deviceId);
          result = "DESIRED_STATE_UPDATED";
       }
-      update(connection, "INSERT INTO printing_device_command (id,tenant_id,device_id,request_id,action,job_id,actor,request_json,status,created_at,expires_at,result_code,cancelled_job_count) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-         id, tenant, deviceId, requestId, action, jobId, actor, request.toString(), REMOTE.contains(action) ? "PENDING" : "SUCCEEDED", now, expires, result, cancelled);
+      update(connection, "INSERT INTO printing_device_command (id,tenant_id,device_id,request_id,action,job_id,actor,request_json,status,created_at,created_time,expires_at,expires_time,result_code,cancelled_job_count,create_date,modify_date) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+         id, tenant, deviceId, requestId, action, jobId, actor, request.toString(), REMOTE.contains(action) ? "PENDING" : "SUCCEEDED", now, stamp, expires, PrintingTimes.column(current.plusSeconds(900)), result, cancelled, stamp, stamp);
       return record(command(connection, deviceId, id));
    }
 
@@ -313,12 +315,14 @@ final class PrintingDeviceControls
                throw new PrintingException(409, "Unknown control revision");
             }
             applied = Math.max(applied, device.getLong("control_applied_revision"));
-            String now = Instant.now().toString();
-            update(connection, "UPDATE printing_device SET control_version=1,control_capabilities=?,control_last_poll_at=?,control_applied_revision=?,agent_version=?,last_seen_at=? WHERE tenant_id=? AND id=?",
-               capabilities.toString(), now, applied, version, now, tenant, deviceId);
+            Instant polled = Instant.now();
+            String now = polled.toString();
+            LocalDateTime stamp = PrintingTimes.column(polled);
+            update(connection, "UPDATE printing_device SET control_version=1,control_capabilities=?,control_last_poll_at=?,control_last_poll_time=?,control_applied_revision=?,agent_version=?,last_seen_at=?,last_seen_time=?,modify_date=? WHERE tenant_id=? AND id=?",
+               capabilities.toString(), now, stamp, applied, version, now, stamp, stamp, tenant, deviceId);
             expire(connection, deviceId);
             JSONArray commands = new JSONArray();
-            for(JSONObject row : query(connection, "SELECT * FROM printing_device_command WHERE tenant_id=? AND device_id=? AND status='PENDING' AND (action<>'REFRESH_INVENTORY' OR ?='CONNECTED') ORDER BY created_at,id LIMIT 20", tenant, deviceId, device.getString("connection_state")))
+            for(JSONObject row : query(connection, "SELECT * FROM printing_device_command WHERE tenant_id=? AND device_id=? AND status='PENDING' AND (action<>'REFRESH_INVENTORY' OR ?='CONNECTED') ORDER BY created_time,id LIMIT 20", tenant, deviceId, device.getString("connection_state")))
             {
                JSONObject value = record(row);
                JSONObject delivery = new JSONObject();
@@ -403,7 +407,7 @@ final class PrintingDeviceControls
                   case "EXPIRED", "OUTCOME_UNKNOWN" -> outcome;
                   default -> "FAILED";
                };
-               update(connection, "UPDATE printing_device_command SET status=?,receipt_json=? WHERE id=? AND tenant_id=? AND device_id=?", status, receipt.toString(), commandId, tenant, deviceId);
+               update(connection, "UPDATE printing_device_command SET status=?,receipt_json=?,modify_date=? WHERE id=? AND tenant_id=? AND device_id=?", status, receipt.toString(), PrintingTimes.now(), commandId, tenant, deviceId);
             }
             connection.commit();
             return new JSONObject().put("accepted", true);
@@ -431,14 +435,15 @@ final class PrintingDeviceControls
          {
             throw new PrintingException(404, "Device not found");
          }
+         sync(connection, deviceId);
          if(before == null)
          {
-            rows = query(connection, "SELECT * FROM printing_device_command WHERE tenant_id=? AND device_id=? ORDER BY created_at DESC,id DESC LIMIT ?", tenant, deviceId, limit + 1);
+            rows = query(connection, "SELECT * FROM printing_device_command WHERE tenant_id=? AND device_id=? ORDER BY created_time DESC,id DESC LIMIT ?", tenant, deviceId, limit + 1);
          }
          else
          {
             JSONObject cursor = command(connection, deviceId, before);
-            rows = query(connection, "SELECT * FROM printing_device_command WHERE tenant_id=? AND device_id=? AND (created_at<? OR (created_at=? AND id<?)) ORDER BY created_at DESC,id DESC LIMIT ?", tenant, deviceId, cursor.getString("created_at"), cursor.getString("created_at"), before, limit + 1);
+            rows = query(connection, "SELECT * FROM printing_device_command WHERE tenant_id=? AND device_id=? AND (created_time<? OR (created_time=? AND id<?)) ORDER BY created_time DESC,id DESC LIMIT ?", tenant, deviceId, cursor.opt("created_time"), cursor.opt("created_time"), before, limit + 1);
          }
          JSONArray commands = new JSONArray();
          for(JSONObject row : rows.subList(0, Math.min(limit, rows.size())))
@@ -455,6 +460,7 @@ final class PrintingDeviceControls
    {
       try(Connection connection = source.getConnection())
       {
+         sync(connection, deviceId);
          return record(command(connection, deviceId, commandId));
       }
    }
@@ -468,14 +474,28 @@ final class PrintingDeviceControls
       {
          throw new PrintingException(404, "Device not found");
       }
+      sync(connection, deviceId);
       return rows.getFirst();
+   }
+
+
+   /***************************************************************************
+    ** Commands are ordered by their creation date-time and expire by their
+    ** expiry date-time. A command a node of the previous version recorded has
+    ** both as text only (neither is ever rewritten), so it gets its date-times
+    ** before any command of the station is compared.
+    ***************************************************************************/
+   private void sync(Connection connection, String deviceId) throws SQLException
+   {
+      PrintingTimes.sync(connection, PrintingTimes.COMMAND, "tenant_id=? AND device_id=? AND (created_time IS NULL OR expires_time IS NULL)", tenant, deviceId);
    }
 
 
    /** Expiry stops delivery, but a later first receipt can still report actual execution. */
    private void expire(Connection connection, String deviceId) throws SQLException
    {
-      update(connection, "UPDATE printing_device_command SET status='EXPIRED' WHERE tenant_id=? AND device_id=? AND status='PENDING' AND expires_at<?", tenant, deviceId, Instant.now().toString());
+      LocalDateTime now = PrintingTimes.now();
+      update(connection, "UPDATE printing_device_command SET status='EXPIRED',modify_date=? WHERE tenant_id=? AND device_id=? AND status='PENDING' AND expires_time<?", now, tenant, deviceId, now);
    }
 
 
@@ -497,7 +517,9 @@ final class PrintingDeviceControls
       JSONObject value = new JSONObject().put("commandId", row.getString("id")).put("requestId", row.getString("request_id")).put("issuedAt", new JSONObject(row.getString("request_json")).getString("issuedAt"))
          .put("deviceId", row.getString("device_id")).put("action", row.getString("action")).put("status", row.getString("status"))
          .put("createdAt", row.getString("created_at")).put("expiresAt", row.getString("expires_at"));
-      if("PENDING".equals(row.getString("status")) && Instant.parse(row.getString("expires_at")).isBefore(Instant.now()))
+      // The texts above are the stored texts, as every client has always read them; whether a pending command has expired is decided on the date-time column.
+      Instant expires = PrintingTimes.instant(row, "expires_time");
+      if("PENDING".equals(row.getString("status")) && expires != null && expires.isBefore(PrintingTimes.micros(Instant.now())))
       {
          value.put("status", "EXPIRED");
       }

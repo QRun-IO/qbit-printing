@@ -22,7 +22,6 @@ package com.kingsrook.qbits.printing;
 
 
 import java.time.Instant;
-import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -31,12 +30,16 @@ import java.util.Set;
 import com.kingsrook.qqq.backend.core.actions.customizers.TableCustomizerInterface;
 import com.kingsrook.qqq.backend.core.actions.permissions.PermissionEnforcement;
 import com.kingsrook.qqq.backend.core.actions.tables.QueryAction;
+import com.kingsrook.qqq.backend.core.context.QContext;
 import com.kingsrook.qqq.backend.core.exceptions.QException;
+import com.kingsrook.qqq.backend.core.exceptions.QValueException;
 import com.kingsrook.qqq.backend.core.model.actions.tables.QueryOrGetInputInterface;
 import com.kingsrook.qqq.backend.core.model.actions.tables.query.QCriteriaOperator;
 import com.kingsrook.qqq.backend.core.model.actions.tables.query.QQueryFilter;
 import com.kingsrook.qqq.backend.core.model.actions.tables.query.QueryInput;
 import com.kingsrook.qqq.backend.core.model.data.QRecord;
+import com.kingsrook.qqq.backend.core.model.metadata.qbits.QBitMetaData;
+import org.jspecify.annotations.Nullable;
 
 
 /*******************************************************************************
@@ -45,7 +48,7 @@ import com.kingsrook.qqq.backend.core.model.data.QRecord;
  *******************************************************************************/
 public class PrintingCommandStatus implements TableCustomizerInterface
 {
-   private static final Set<String> DEPENDENCIES = Set.of("id", "status", "expires_at");
+   private static final Set<String> DEPENDENCIES = Set.of("id", "status", "expires_time");
    private static final Set<String> TERMINAL = Set.of("SUCCEEDED", "FAILED", "EXPIRED", "OUTCOME_UNKNOWN");
 
 
@@ -66,10 +69,11 @@ public class PrintingCommandStatus implements TableCustomizerInterface
          throw new QException("Select id with derived command status");
       }
       Map<String, QRecord> dependencies = dependencies(records);
+      Map<String, Map<String, Instant>> current = current(PrintingTimes.COMMAND, records);
       Instant now = Instant.now();
       for(QRecord record : records)
       {
-         QRecord values = dependencies.getOrDefault(record.getValueString("id"), record);
+         QRecord values = with(dependencies.getOrDefault(record.getValueString("id"), record), current.get(record.getValueString("id")));
          record.setValue("command_status", effective(values, now));
       }
       return records;
@@ -109,6 +113,56 @@ public class PrintingCommandStatus implements TableCustomizerInterface
 
 
    /***************************************************************************
+    ** The date-time fields a status is derived from, for the rows just read, as
+    ** the columns hold them once brought up to the text a node of the previous
+    ** version may have written last. Nothing is written by a screen read. The
+    ** rows belong to the tenant of this instance's printing service, or they are
+    ** not its rows and nothing is returned for them.
+    ***************************************************************************/
+   static Map<String, Map<String, Instant>> current(PrintingTimes.Columns columns, List<QRecord> records) throws QException
+   {
+      List<String> ids = records.stream().map(record -> record.getValueString("id")).filter(java.util.Objects::nonNull).toList();
+      Map<String, Map<String, Instant>> result = new HashMap<>();
+      if(ids.isEmpty())
+      {
+         return result;
+      }
+      try
+      {
+         for(QBitMetaData metadata : QContext.getQInstance().getQBits().values())
+         {
+            if(metadata.getConfig() instanceof PrintingQBitConfig config && config.getService() != null)
+            {
+               result.putAll(config.getService().currentTimes(columns, ids));
+            }
+         }
+         return result;
+      }
+      catch(java.sql.SQLException exception)
+      {
+         throw new QException("Could not read printing times", exception);
+      }
+   }
+
+
+
+   /***************************************************************************
+    ** The values a status is derived from, with the current date-time fields.
+    ***************************************************************************/
+   static QRecord with(QRecord values, @Nullable Map<String, Instant> current)
+   {
+      if(current == null)
+      {
+         return values;
+      }
+      QRecord result = new QRecord(values);
+      current.forEach(result::setValue);
+      return result;
+   }
+
+
+
+   /***************************************************************************
     ** A terminal receipt wins; a pending command needs a valid expiry observation.
     ***************************************************************************/
    static String effective(QRecord record, Instant now)
@@ -122,16 +176,17 @@ public class PrintingCommandStatus implements TableCustomizerInterface
       {
          return "UNKNOWN";
       }
-      String expiresAt = record.getValueString("expires_at");
-      if(expiresAt == null || expiresAt.isBlank())
-      {
-         return "UNKNOWN";
-      }
       try
       {
-         return Instant.parse(expiresAt).isBefore(now) ? "EXPIRED" : "PENDING";
+         // Compared at the precision the column holds.
+         Instant expires = record.getValueInstant("expires_time");
+         if(expires == null)
+         {
+            return "UNKNOWN";
+         }
+         return expires.isBefore(PrintingTimes.micros(now)) ? "EXPIRED" : "PENDING";
       }
-      catch(DateTimeParseException exception)
+      catch(QValueException exception)
       {
          return "UNKNOWN";
       }

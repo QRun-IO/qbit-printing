@@ -1,5 +1,12 @@
 # Follow-up
 
+## Open — text time columns (second step of the table standard)
+
+The 1.2.0 line added a date-time column beside every time kept as text and compares on it; the text columns are still written for the previous version (see the changelog and `docs/TABLE-STANDARD-postgresql.sql`).
+
+- [ ] Two releases after the one that added the date-time columns: stop writing the sixteen `_at` text columns and remove `PrintingTimes.sync` and the read-side lookups; decide and announce how the payload time texts are produced from the date-time columns.
+- [ ] In that release's schema step: drop the text columns, their indexes, the triggers and the three helper routines of the table-standard step.
+
 ## Current — release closeout (2026-11-04)
 
 - [x] Adopt published QQQ 4.1.0-RC.21 and complete the existing local verification.

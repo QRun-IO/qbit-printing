@@ -30,6 +30,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Instant;
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.HexFormat;
@@ -104,7 +105,7 @@ public class PrintingService
       deviceControlPoll(device, control);
       try(Connection connection = dataSource.getConnection())
       {
-         if(update(connection, "UPDATE printing_device SET realtime_applied_revision=CASE WHEN realtime_applied_revision<? THEN ? ELSE realtime_applied_revision END WHERE tenant_id=? AND id=? AND EXISTS (SELECT 1 FROM printing_settings WHERE tenant_id=? AND realtime_revision>=?)", settings, settings, tenantId, device, tenantId, settings) != 1)
+         if(update(connection, "UPDATE printing_device SET realtime_applied_revision=CASE WHEN realtime_applied_revision<? THEN ? ELSE realtime_applied_revision END, modify_date=? WHERE tenant_id=? AND id=? AND EXISTS (SELECT 1 FROM printing_settings WHERE tenant_id=? AND realtime_revision>=?)", settings, settings, PrintingTimes.now(), tenantId, device, tenantId, settings) != 1)
          {
             throw new PrintingException(409, "Realtime settings changed before acknowledgment");
          }
@@ -118,7 +119,8 @@ public class PrintingService
       try(Connection connection = dataSource.getConnection())
       {
          requireDevice(connection, device);
-         update(connection, "UPDATE printing_device SET control_last_poll_at=? WHERE tenant_id=? AND id=? AND enabled=1", Instant.now().toString(), tenantId, device);
+         Instant now = Instant.now();
+         update(connection, "UPDATE printing_device SET control_last_poll_at=?, control_last_poll_time=?, modify_date=? WHERE tenant_id=? AND id=? AND enabled=1", now.toString(), PrintingTimes.column(now), PrintingTimes.column(now), tenantId, device);
       }
    }
 
@@ -168,7 +170,7 @@ public class PrintingService
             {
                throw new PrintingException(409, "Realtime settings revision capacity is exhausted");
             }
-            update(connection, "UPDATE printing_settings SET realtime_policy_json=?, realtime_revision=? WHERE tenant_id=?", request.toString(), revision, tenantId);
+            update(connection, "UPDATE printing_settings SET realtime_policy_json=?, realtime_revision=?, modify_date=? WHERE tenant_id=?", request.toString(), revision, PrintingTimes.now(), tenantId);
             connection.commit();
             result = policy.toJson(revision);
          }
@@ -353,7 +355,7 @@ public class PrintingService
                statement.execute();
             }
          }
-         PrintingAdmission.initialize(connection, tenantId);
+         PrintingAdmission.initialize(connection);
          PrintingDeviceControls.initialize(connection);
          update(connection, "ALTER TABLE printing_device ADD COLUMN IF NOT EXISTS bound_user_id VARCHAR(200)");
          dropJobDeviceForeignKey(connection);
@@ -367,6 +369,9 @@ public class PrintingService
          widenColumn(connection, "printing_job", "spooler_job_id", 128);
          widenColumn(connection, "printing_event", "id", 128);
          widenColumn(connection, "printing_event", "event_json", 16000);
+         // The standard dates and the date-time columns exist before the first row of this version is written.
+         PrintingTimes.initialize(connection);
+         PrintingAdmission.initializeTenant(connection, tenantId);
       }
    }
 
@@ -609,12 +614,15 @@ public class PrintingService
       }
       try(Connection connection = dataSource.getConnection())
       {
+         // A code issued through a node of the previous version has its expiry as text only.
+         PrintingTimes.sync(connection, PrintingTimes.ENROLLMENT, "code_hash=?", hash(code));
          List<JSONObject> previous = query(connection, "SELECT * FROM printing_enrollment WHERE code_hash=?", hash(code));
          if(previous.isEmpty())
          {
             try
             {
-               update(connection, "INSERT INTO printing_enrollment (code_hash, tenant_id, facility_id, device_name, expires_at) VALUES (?, ?, ?, ?, ?)", hash(code), tenantId, facilityId, deviceName, expires);
+               LocalDateTime stamp = PrintingTimes.now();
+               update(connection, "INSERT INTO printing_enrollment (code_hash, tenant_id, facility_id, device_name, expires_at, expires_time, create_date, modify_date) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", hash(code), tenantId, facilityId, deviceName, expires, PrintingTimes.column(expires), stamp, stamp);
             }
             catch(SQLException exception)
             {
@@ -622,6 +630,7 @@ public class PrintingService
                {
                   throw exception;
                }
+               PrintingTimes.sync(connection, PrintingTimes.ENROLLMENT, "code_hash=?", hash(code));
                previous = query(connection, "SELECT * FROM printing_enrollment WHERE code_hash=?", hash(code));
                if(previous.isEmpty())
                {
@@ -633,7 +642,7 @@ public class PrintingService
          {
             JSONObject old = previous.getFirst();
             if(old.getInt("consumed") != 0 || !tenantId.equals(old.getString("tenant_id")) || !facilityId.equals(old.getString("facility_id"))
-               || !deviceName.equals(old.getString("device_name")) || !expires.equals(old.getString("expires_at")))
+               || !deviceName.equals(old.getString("device_name")) || !Objects.equals(PrintingTimes.column(expires), old.opt("expires_time")))
             {
                throw new PrintingException(409, "Enrollment request was already consumed or changed; restart enrollment");
             }
@@ -658,7 +667,9 @@ public class PrintingService
    {
       try(Connection connection = dataSource.getConnection())
       {
-         List<JSONObject> rows = query(connection, "SELECT facility_id FROM printing_enrollment WHERE tenant_id=? AND code_hash=? AND consumed=0 AND expires_at>?", tenantId, hash(required(code, "enrollmentCode")), Instant.now().toString());
+         String codeHash = hash(required(code, "enrollmentCode"));
+         PrintingTimes.sync(connection, PrintingTimes.ENROLLMENT, "tenant_id=? AND code_hash=?", tenantId, codeHash);
+         List<JSONObject> rows = query(connection, "SELECT facility_id FROM printing_enrollment WHERE tenant_id=? AND code_hash=? AND consumed=0 AND expires_time>?", tenantId, codeHash, PrintingTimes.now());
          if(rows.isEmpty())
          {
             throw new PrintingException(401, "Enrollment code is invalid or expired");
@@ -681,8 +692,12 @@ public class PrintingService
          connection.setAutoCommit(false);
          try
          {
+            PrintingTimes.sync(connection, PrintingTimes.ENROLLMENT, "code_hash=? AND tenant_id=?", codeHash, tenantId);
             List<JSONObject> codes = query(connection, "SELECT * FROM printing_enrollment WHERE code_hash=? AND tenant_id=? FOR UPDATE", codeHash, tenantId);
-            if(codes.isEmpty() || codes.getFirst().getInt("consumed") != 0 || !Instant.parse(codes.getFirst().getString("expires_at")).isAfter(Instant.now()))
+            Instant now = Instant.now();
+            Instant expires = codes.isEmpty() ? null : PrintingTimes.instant(codes.getFirst(), "expires_time");
+            // An expiry that is no time admits nobody.
+            if(codes.isEmpty() || codes.getFirst().getInt("consumed") != 0 || expires == null || !expires.isAfter(PrintingTimes.micros(now)))
             {
                throw new PrintingException(401, "Enrollment code is invalid or expired");
             }
@@ -690,8 +705,9 @@ public class PrintingService
             String id = UUID.randomUUID().toString();
             String token = secret();
             String computerName = required(request.optString("deviceName"), "deviceName");
-            update(connection, "INSERT INTO printing_device (id, tenant_id, facility_id, name, agent_version, token_hash, last_seen_at, enabled, computer_name, bound_user_id) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)", id, tenantId, code.getString("facility_id"), computerName, required(request.optString("agentVersion"), "agentVersion"), hash(token), Instant.now().toString(), computerName, principalId);
-            update(connection, "UPDATE printing_enrollment SET consumed=1 WHERE code_hash=?", codeHash);
+            LocalDateTime stamp = PrintingTimes.column(now);
+            update(connection, "INSERT INTO printing_device (id, tenant_id, facility_id, name, agent_version, token_hash, last_seen_at, last_seen_time, enabled, computer_name, bound_user_id, create_date, modify_date) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)", id, tenantId, code.getString("facility_id"), computerName, required(request.optString("agentVersion"), "agentVersion"), hash(token), now.toString(), stamp, computerName, principalId, stamp, stamp);
+            update(connection, "UPDATE printing_enrollment SET consumed=1, modify_date=? WHERE code_hash=?", stamp, codeHash);
             connection.commit();
             return new JSONObject().put("protocolVersion", 1).put("deviceId", id).put("deviceToken", token).put("pollIntervalSeconds", 5);
          }
@@ -742,7 +758,7 @@ public class PrintingService
             String owner = rows.getFirst().optString("bound_user_id", null);
             if(owner == null && bind)
             {
-               update(connection, "UPDATE printing_device SET bound_user_id=? WHERE tenant_id=? AND id=? AND bound_user_id IS NULL", principalId, tenantId, deviceId);
+               update(connection, "UPDATE printing_device SET bound_user_id=?, modify_date=? WHERE tenant_id=? AND id=? AND bound_user_id IS NULL", principalId, PrintingTimes.now(), tenantId, deviceId);
             }
             else if(!principalId.equals(owner))
             {
@@ -765,7 +781,8 @@ public class PrintingService
     ***************************************************************************/
    public JSONObject heartbeat(String deviceId, JSONObject request) throws SQLException
    {
-      String now = Instant.now().toString();
+      Instant seen = Instant.now();
+      String now = seen.toString();
       try(Connection connection = dataSource.getConnection())
       {
          connection.setAutoCommit(false);
@@ -774,7 +791,7 @@ public class PrintingService
             requireDevice(connection, deviceId);
             query(connection, "SELECT id FROM printing_device WHERE id=? FOR UPDATE", deviceId);
             requireDevice(connection, deviceId);
-            update(connection, "UPDATE printing_device SET last_seen_at=?, agent_version=? WHERE id=?", now, required(request.optString("agentVersion"), "agentVersion"), deviceId);
+            update(connection, "UPDATE printing_device SET last_seen_at=?, last_seen_time=?, agent_version=?, modify_date=? WHERE id=?", now, PrintingTimes.column(seen), required(request.optString("agentVersion"), "agentVersion"), PrintingTimes.column(seen), deviceId);
             JSONObject profile = request.optJSONObject("profile");
             if(!request.isNull("profile") && profile == null)
             {
@@ -842,7 +859,7 @@ public class PrintingService
                incoming.add(required(printers.getJSONObject(index).optString("printerId"), "printerId"));
             }
             PrintingAdmission.inventory(connection, tenantId, deviceId, incoming, new PrintingAdmissionSettings(dataSource, tenantId, admissionLimits).effective(connection));
-            update(connection, "UPDATE printing_printer SET status='UNKNOWN', available=0 WHERE device_id=? AND available=1", deviceId);
+            update(connection, "UPDATE printing_printer SET status='UNKNOWN', available=0, modify_date=? WHERE device_id=? AND available=1", PrintingTimes.now(), deviceId);
             for(int index = 0; index < printers.length(); index++)
             {
                JSONObject printer = printers.getJSONObject(index);
@@ -856,24 +873,27 @@ public class PrintingService
                {
                   throw new PrintingException(400, "Invalid printer status or supported formats");
                }
-               String now = Instant.now().toString();
+               Instant seen = Instant.now();
+               String now = seen.toString();
+               LocalDateTime stamp = PrintingTimes.column(seen);
                String driver = optionalText(printer.optString("driverName"), "driverName", 1024);
                String port = optionalText(printer.optString("portName"), "portName", 1024);
-               if(update(connection, "UPDATE printing_printer SET removed_at=NULL, enabled=0 WHERE device_id=? AND printer_id=? AND removed_at IS NOT NULL", deviceId, printerId) > 0)
+               if(update(connection, "UPDATE printing_printer SET removed_at=NULL, removed_time=NULL, enabled=0, modify_date=? WHERE device_id=? AND printer_id=? AND removed_at IS NOT NULL", stamp, deviceId, printerId) > 0)
                {
                   // A removed queue shared again re-enters the inventory as it was first discovered: exposed, awaiting approval, history intact.
                   LOG.info("A removed printer re-appeared in the device inventory and awaits approval again", logPair("deviceId", deviceId), logPair("printerId", printerId));
                }
-               int changed = update(connection, "UPDATE printing_printer SET queue_name=?, name=COALESCE(NULLIF(display_name,''),?), driver_name=?, port_name=?, status=?, formats=?, last_seen_at=?, available=1 WHERE device_id=? AND printer_id=?", name, name, driver, port, status, formats, now, deviceId, printerId);
+               int changed = update(connection, "UPDATE printing_printer SET queue_name=?, name=COALESCE(NULLIF(display_name,''),?), driver_name=?, port_name=?, status=?, formats=?, last_seen_at=?, last_seen_time=?, available=1, modify_date=? WHERE device_id=? AND printer_id=?", name, name, driver, port, status, formats, now, stamp, stamp, deviceId, printerId);
                if(changed == 0)
                {
-                  update(connection, "INSERT INTO printing_printer (id, tenant_id, device_id, printer_id, name, driver_name, port_name, status, formats, enabled, last_seen_at, available, queue_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 1, ?)", UUID.randomUUID().toString(), tenantId, deviceId, printerId, name, driver, port, status, formats, now, name);
+                  update(connection, "INSERT INTO printing_printer (id, tenant_id, device_id, printer_id, name, driver_name, port_name, status, formats, enabled, last_seen_at, last_seen_time, available, queue_name, create_date, modify_date) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 1, ?, ?, ?)", UUID.randomUUID().toString(), tenantId, deviceId, printerId, name, driver, port, status, formats, now, stamp, name, stamp, stamp);
                }
                String rowId = query(connection, "SELECT id FROM printing_printer WHERE device_id=? AND printer_id=?", deviceId, printerId).getFirst().getString("id");
-               update(connection, "UPDATE printing_printer SET media_profiles_json=? WHERE id=?", PrintingMediaProfile.inventory(printer).toString(), rowId);
+               update(connection, "UPDATE printing_printer SET media_profiles_json=?, modify_date=? WHERE id=?", PrintingMediaProfile.inventory(printer).toString(), stamp, rowId);
                updateProfile(connection, "printing_printer", rowId, printer, "displayName", "queue_name");
             }
-            update(connection, "UPDATE printing_device SET last_seen_at=? WHERE id=?", Instant.now().toString(), deviceId);
+            Instant seen = Instant.now();
+            update(connection, "UPDATE printing_device SET last_seen_at=?, last_seen_time=?, modify_date=? WHERE id=?", seen.toString(), PrintingTimes.column(seen), PrintingTimes.column(seen), deviceId);
             connection.commit();
          }
          catch(Exception exception)
@@ -918,7 +938,7 @@ public class PrintingService
       try(Connection connection = dataSource.getConnection())
       {
          requireDevice(connection, deviceId);
-         if(update(connection, "UPDATE printing_printer SET enabled=? WHERE device_id=? AND printer_id=? AND removed_at IS NULL", enabled ? 1 : 0, deviceId, printerId) == 0)
+         if(update(connection, "UPDATE printing_printer SET enabled=?, modify_date=? WHERE device_id=? AND printer_id=? AND removed_at IS NULL", enabled ? 1 : 0, PrintingTimes.now(), deviceId, printerId) == 0)
          {
             if(!query(connection, "SELECT id FROM printing_printer WHERE device_id=? AND printer_id=?", deviceId, printerId).isEmpty())
             {
@@ -947,7 +967,8 @@ public class PrintingService
       try(Connection connection = dataSource.getConnection())
       {
          requireDeviceRow(connection, deviceId);
-         if(update(connection, "UPDATE printing_printer SET removed_at=?, enabled=0, available=0 WHERE tenant_id=? AND device_id=? AND printer_id=? AND removed_at IS NULL", Instant.now().toString(), tenantId, deviceId, printerId) == 0
+         Instant removed = Instant.now();
+         if(update(connection, "UPDATE printing_printer SET removed_at=?, removed_time=?, enabled=0, available=0, modify_date=? WHERE tenant_id=? AND device_id=? AND printer_id=? AND removed_at IS NULL", removed.toString(), PrintingTimes.column(removed), PrintingTimes.column(removed), tenantId, deviceId, printerId) == 0
             && query(connection, "SELECT id FROM printing_printer WHERE tenant_id=? AND device_id=? AND printer_id=?", tenantId, deviceId, printerId).isEmpty())
          {
             throw new PrintingException(404, "Printer not found");
@@ -979,9 +1000,11 @@ public class PrintingService
          {
             throw new PrintingException(409, "Revoke the " + PrintingNames.STATION_LOWER + "'s access before removing it");
          }
-         String now = Instant.now().toString();
-         update(connection, "UPDATE printing_device SET removed_at=? WHERE tenant_id=? AND id=? AND removed_at IS NULL", now, tenantId, deviceId);
-         update(connection, "UPDATE printing_printer SET removed_at=?, enabled=0, available=0 WHERE tenant_id=? AND device_id=? AND removed_at IS NULL", now, tenantId, deviceId);
+         Instant removed = Instant.now();
+         String now = removed.toString();
+         LocalDateTime stamp = PrintingTimes.column(removed);
+         update(connection, "UPDATE printing_device SET removed_at=?, removed_time=?, modify_date=? WHERE tenant_id=? AND id=? AND removed_at IS NULL", now, stamp, stamp, tenantId, deviceId);
+         update(connection, "UPDATE printing_printer SET removed_at=?, removed_time=?, enabled=0, available=0, modify_date=? WHERE tenant_id=? AND device_id=? AND removed_at IS NULL", now, stamp, stamp, tenantId, deviceId);
       }
       realtimeBus.publish(tenantId, deviceId);
    }
@@ -1074,13 +1097,13 @@ public class PrintingService
             Instant now = Instant.now();
             String name = plan.getString("name");
             String computer = plan.getString("computerName");
-            update(connection, "UPDATE printing_job SET device_name=COALESCE(device_name,?), computer_name=COALESCE(computer_name,?) WHERE tenant_id=? AND device_id=? AND (device_name IS NULL OR computer_name IS NULL)", name, computer, tenantId, deviceId);
+            update(connection, "UPDATE printing_job SET device_name=COALESCE(device_name,?), computer_name=COALESCE(computer_name,?), modify_date=? WHERE tenant_id=? AND device_id=? AND (device_name IS NULL OR computer_name IS NULL)", name, computer, PrintingTimes.column(now), tenantId, deviceId);
             List<JSONObject> printers = query(connection, "SELECT id, printer_id, name, queue_name FROM printing_printer WHERE tenant_id=? AND device_id=? ORDER BY name, id", tenantId, deviceId);
             for(JSONObject printer : printers)
             {
                namePrinterJobs(connection, printer, deviceId);
             }
-            int[] closed = closeOpenJobs(connection, "device_id=?", new Object[] {deviceId}, PrintingNames.STATION_LOWER, actor, now);
+            int[] closed = closeOpenJobs(connection, deviceId, "device_id=?", new Object[] {deviceId}, PrintingNames.STATION_LOWER, actor, now);
             long kept = query(connection, "SELECT COUNT(*) AS n FROM printing_job WHERE tenant_id=? AND device_id=?", tenantId, deviceId).getFirst().getLong("n");
             for(JSONObject printer : printers)
             {
@@ -1142,9 +1165,9 @@ public class PrintingService
             refuseIfPlanned(plan);
             Instant now = Instant.now();
             JSONObject printer = new JSONObject().put("id", printerRowId).put("printer_id", plan.getString("printerKey")).put("name", plan.getString("name")).put("queue_name", plan.getString("queueName"));
-            update(connection, "UPDATE printing_job SET device_name=COALESCE(device_name,?), computer_name=COALESCE(computer_name,?) WHERE tenant_id=? AND " + PRINTER_JOBS, plan.getString("stationName"), plan.getString("computerName"), tenantId, printerRowId, deviceId, plan.getString("printerKey"));
+            update(connection, "UPDATE printing_job SET device_name=COALESCE(device_name,?), computer_name=COALESCE(computer_name,?), modify_date=? WHERE tenant_id=? AND " + PRINTER_JOBS, plan.getString("stationName"), plan.getString("computerName"), PrintingTimes.column(now), tenantId, printerRowId, deviceId, plan.getString("printerKey"));
             namePrinterJobs(connection, printer, deviceId);
-            int[] closed = closeOpenJobs(connection, PRINTER_JOBS, new Object[] {printerRowId, deviceId, plan.getString("printerKey")}, PrintingNames.PRINTER_LOWER, actor, now);
+            int[] closed = closeOpenJobs(connection, deviceId, PRINTER_JOBS, new Object[] {printerRowId, deviceId, plan.getString("printerKey")}, PrintingNames.PRINTER_LOWER, actor, now);
             long kept = query(connection, "SELECT COUNT(*) AS n FROM printing_job WHERE tenant_id=? AND " + PRINTER_JOBS, tenantId, printerRowId, deviceId, plan.getString("printerKey")).getFirst().getLong("n");
             recordDeletion(connection, "PRINTER", printerRowId, plan.getString("name"), plan.getString("computerName"), plan.getString("queueName"), plan.optString("facilityId", null), deviceId, actor, now, 0, closed[0], closed[1], kept);
             update(connection, "DELETE FROM printing_printer WHERE tenant_id=? AND id=?", tenantId, printerRowId);
@@ -1185,6 +1208,8 @@ public class PrintingService
     ***************************************************************************/
    private JSONObject deviceDeletionPlan(Connection connection, String deviceId, boolean lock) throws SQLException
    {
+      // A station that reports through a node of the previous version has its last contact as text only.
+      PrintingTimes.sync(connection, PrintingTimes.DEVICE, "tenant_id=? AND id=?", tenantId, deviceId);
       List<JSONObject> rows = query(connection, "SELECT * FROM printing_device WHERE tenant_id=? AND id=?" + (lock ? " FOR UPDATE" : ""), tenantId, deviceId);
       if(rows.isEmpty())
       {
@@ -1221,6 +1246,7 @@ public class PrintingService
       String deviceId = printer.getString("device_id");
       String key = printer.getString("printer_id");
       String name = printer.getString("name");
+      PrintingTimes.sync(connection, PrintingTimes.DEVICE, "tenant_id=? AND id=?", tenantId, deviceId);
       JSONObject device = query(connection, "SELECT * FROM printing_device WHERE tenant_id=? AND id=?", tenantId, deviceId).getFirst();
       long inProgress = jobCount(connection, PRINTER_JOBS + " AND status IN ('CLAIMED','RECEIVED','SUBMITTING')", printerRowId, deviceId, key);
       JSONObject plan = new JSONObject().put("printerId", printerRowId).put("deviceId", deviceId).put("printerKey", key).put("name", name).put("queueName", printer.optString("queue_name", name))
@@ -1262,7 +1288,7 @@ public class PrintingService
          return false;
       }
       QRecord record = new QRecord().withValue("enabled", device.getInt("enabled")).withValue("connection_state", device.optString("connection_state", "CONNECTED"))
-         .withValue("last_seen_at", device.optString("last_seen_at", null)).withValue("control_last_poll_at", device.optString("control_last_poll_at", null))
+         .withValue("last_seen_time", PrintingTimes.instant(device, "last_seen_time")).withValue("control_last_poll_time", PrintingTimes.instant(device, "control_last_poll_time"))
          .withValue("dispatch_paused", device.optInt("dispatch_paused", 0));
       return Set.of("ONLINE", "PAUSED").contains(PrintingDeviceStatus.presence(record, now));
    }
@@ -1301,8 +1327,8 @@ public class PrintingService
    private void namePrinterJobs(Connection connection, JSONObject printer, String deviceId) throws SQLException
    {
       String name = printer.getString("name");
-      update(connection, "UPDATE printing_job SET printer_name=COALESCE(printer_name,?), queue_name=COALESCE(queue_name,?) WHERE tenant_id=? AND " + PRINTER_JOBS + " AND (printer_name IS NULL OR queue_name IS NULL)",
-         name, printer.optString("queue_name", name), tenantId, printer.getString("id"), deviceId, printer.getString("printer_id"));
+      update(connection, "UPDATE printing_job SET printer_name=COALESCE(printer_name,?), queue_name=COALESCE(queue_name,?), modify_date=? WHERE tenant_id=? AND " + PRINTER_JOBS + " AND (printer_name IS NULL OR queue_name IS NULL)",
+         name, printer.optString("queue_name", name), PrintingTimes.now(), tenantId, printer.getString("id"), deviceId, printer.getString("printer_id"));
    }
 
 
@@ -1312,20 +1338,22 @@ public class PrintingService
     ** a job that was sent without a reported result becomes OUTCOME_UNKNOWN.
     ** Each gets a job event naming the actor. Returns {canceled, unknown}.
     ***************************************************************************/
-   private int[] closeOpenJobs(Connection connection, String predicate, Object[] values, String what, String actor, Instant now) throws SQLException
+   private int[] closeOpenJobs(Connection connection, String deviceId, String predicate, Object[] values, String what, String actor, Instant now) throws SQLException
    {
       Object[] scoped = new Object[values.length + 1];
       scoped[0] = tenantId;
       System.arraycopy(values, 0, scoped, 1, values.length);
       int[] closed = new int[2];
-      for(JSONObject job : query(connection, "SELECT id, status FROM printing_job WHERE tenant_id=? AND " + predicate + " AND status IN ('QUEUED','CLAIMED','RECEIVED','SUBMITTING') ORDER BY created_at, id FOR UPDATE", scoped))
+      LocalDateTime stamp = PrintingTimes.column(now);
+      PrintingTimes.sync(connection, PrintingTimes.JOB, "tenant_id=? AND device_id=? AND status IN ('QUEUED','CLAIMED','RECEIVED','SUBMITTING') AND created_time IS NULL", tenantId, deviceId);
+      for(JSONObject job : query(connection, "SELECT id, status FROM printing_job WHERE tenant_id=? AND " + predicate + " AND status IN ('QUEUED','CLAIMED','RECEIVED','SUBMITTING') ORDER BY created_time, id FOR UPDATE", scoped))
       {
          boolean queued = "QUEUED".equals(job.getString("status"));
          String status = queued ? "FAILED" : "OUTCOME_UNKNOWN";
          String message = queued ? "Canceled before dispatch: its " + what + " was deleted" : "Its " + what + " was deleted before a result was reported; check the printer for output before printing again";
          JSONObject event = new JSONObject().put("type", "DELETED").put("origin", "SERVER_DELETION").put("status", status).put("actor", actor).put("message", message);
-         update(connection, "INSERT INTO printing_event (id, job_id, status, event_json, created_at, event_origin) VALUES (?, ?, ?, ?, ?, 'SERVER_DELETION')", UUID.randomUUID().toString(), job.getString("id"), status, event.toString(), now.toString());
-         update(connection, "UPDATE printing_job SET status=?, message=? WHERE id=?", status, message, job.getString("id"));
+         update(connection, "INSERT INTO printing_event (id, job_id, status, event_json, created_at, created_time, event_origin, create_date, modify_date) VALUES (?, ?, ?, ?, ?, ?, 'SERVER_DELETION', ?, ?)", UUID.randomUUID().toString(), job.getString("id"), status, event.toString(), now.toString(), stamp, stamp, stamp);
+         update(connection, "UPDATE printing_job SET status=?, message=?, modify_date=? WHERE id=?", status, message, stamp, job.getString("id"));
          closed[queued ? 0 : 1]++;
       }
       return closed;
@@ -1340,8 +1368,9 @@ public class PrintingService
    private void recordDeletion(Connection connection, String kind, String recordId, String name, @Nullable String computer, @Nullable String queue, @Nullable String facility, @Nullable String deviceId,
       String actor, Instant now, int printers, int cancelled, int unknown, long kept) throws SQLException
    {
-      update(connection, "INSERT INTO printing_deletion (id, tenant_id, kind, record_id, name, computer_name, queue_name, facility_id, device_id, actor, deleted_time, printer_count, cancelled_job_count, unknown_job_count, kept_job_count) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-         UUID.randomUUID().toString(), tenantId, kind, recordId, name, computer, queue, facility, deviceId, actor, java.time.LocalDateTime.ofInstant(now, java.time.ZoneOffset.UTC), printers, cancelled, unknown, kept);
+      // A deletion is written once and never changed: create_date and modify_date are the time of the deletion.
+      update(connection, "INSERT INTO printing_deletion (id, tenant_id, kind, record_id, name, computer_name, queue_name, facility_id, device_id, actor, deleted_time, printer_count, cancelled_job_count, unknown_job_count, kept_job_count, create_date, modify_date) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         UUID.randomUUID().toString(), tenantId, kind, recordId, name, computer, queue, facility, deviceId, actor, java.time.LocalDateTime.ofInstant(now, java.time.ZoneOffset.UTC), printers, cancelled, unknown, kept, PrintingTimes.column(now), PrintingTimes.column(now));
    }
 
 
@@ -1675,19 +1704,22 @@ public class PrintingService
                configuredStorage().put(storageTableName, reference, format, content);
             }
             checkSubmission(guard);
-            // One instant, two columns: created_at is the ISO-8601 text the queue SQL and protocol compare; created_time is the UTC timestamp QQQ filters as a date-time.
+            // One instant, two columns: created_at is the ISO-8601 text the job API returns and the previous version reads; created_time is the date-time the queue, the history and QQQ compare.
             Instant createdAt = Instant.now();
+            LocalDateTime created = PrintingTimes.column(createdAt);
             // The names the station and printer have now are stored on the job, so its history reads the same after either is renamed or deleted.
             JSONObject station = query(connection, "SELECT name, computer_name FROM printing_device WHERE tenant_id=? AND id=?", tenantId, deviceId).getFirst();
-            update(connection, "INSERT INTO printing_job (id, tenant_id, device_id, printer_id, title, format, content_hash, content_base64, content_length, options_json, idempotency_key, created_at, created_time, status, printer_row_id, content_storage_table, content_reference, content_binding, device_name, computer_name, printer_name, queue_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'QUEUED', ?, ?, ?, ?, ?, ?, ?, ?)", id, tenantId, deviceId, printerId, title, format, digest, storageTableName == null ? Base64.getEncoder().encodeToString(content) : null, content.length, options.toString(), key, createdAt.toString(), java.time.LocalDateTime.ofInstant(createdAt, java.time.ZoneOffset.UTC), printers.getFirst().getString("id"), storageTableName, storageTableName == null ? null : reference, storageTableName == null ? null : binding,
-               station.getString("name"), station.optString("computer_name", station.getString("name")), printers.getFirst().getString("name"), printers.getFirst().optString("queue_name", printers.getFirst().getString("name")));
+            update(connection, "INSERT INTO printing_job (id, tenant_id, device_id, printer_id, title, format, content_hash, content_base64, content_length, options_json, idempotency_key, created_at, created_time, status, printer_row_id, content_storage_table, content_reference, content_binding, device_name, computer_name, printer_name, queue_name, create_date, modify_date) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'QUEUED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", id, tenantId, deviceId, printerId, title, format, digest, storageTableName == null ? Base64.getEncoder().encodeToString(content) : null, content.length, options.toString(), key, createdAt.toString(), created, printers.getFirst().getString("id"), storageTableName, storageTableName == null ? null : reference, storageTableName == null ? null : binding,
+               station.getString("name"), station.optString("computer_name", station.getString("name")), printers.getFirst().getString("name"), printers.getFirst().optString("queue_name", printers.getFirst().getString("name")), created, created);
             if(bound != null)
             {
                String eventId = UUID.randomUUID().toString();
-               String acceptedAt = Instant.now().toString();
-               update(connection, "UPDATE printing_job SET retained_actor_id=?, retained_binding_json=?, accepted_event_id=? WHERE id=?", bound.actor(), bound.json(), eventId, id);
+               Instant accepted = Instant.now();
+               String acceptedAt = accepted.toString();
+               LocalDateTime stamp = PrintingTimes.column(accepted);
+               update(connection, "UPDATE printing_job SET retained_actor_id=?, retained_binding_json=?, accepted_event_id=?, modify_date=? WHERE id=?", bound.actor(), bound.json(), eventId, stamp, id);
                JSONObject event = new JSONObject().put("type", "ACCEPTED").put("origin", "SERVER_ACCEPTANCE").put("status", "QUEUED");
-               update(connection, "INSERT INTO printing_event (id, job_id, status, event_json, created_at, event_origin) VALUES (?, ?, 'QUEUED', ?, ?, 'SERVER_ACCEPTANCE')", eventId, id, event.toString(), acceptedAt);
+               update(connection, "INSERT INTO printing_event (id, job_id, status, event_json, created_at, created_time, event_origin, create_date, modify_date) VALUES (?, ?, 'QUEUED', ?, ?, ?, 'SERVER_ACCEPTANCE', ?, ?)", eventId, id, event.toString(), acceptedAt, stamp, stamp, stamp);
             }
             update(connection, "DELETE FROM printing_document_orphan WHERE id=? AND tenant_id=?", id, tenantId);
             JSONObject stored = query(connection, "SELECT " + JOB_COLUMNS + ", retained_binding_json, retained_actor_id, accepted_event_id FROM printing_job WHERE id=?", id).getFirst();
@@ -1816,7 +1848,8 @@ public class PrintingService
       {
          requireDevice(connection, deviceId);
          JSONArray result = new JSONArray();
-         for(JSONObject row : query(connection, "SELECT " + JOB_COLUMNS + " FROM printing_job WHERE tenant_id=? AND device_id=? AND status='QUEUED' ORDER BY created_at, id LIMIT 50", tenantId, deviceId))
+         syncQueue(connection, deviceId);
+         for(JSONObject row : query(connection, "SELECT " + JOB_COLUMNS + " FROM printing_job WHERE tenant_id=? AND device_id=? AND status='QUEUED' ORDER BY created_time, id LIMIT 50", tenantId, deviceId))
          {
             result.put(job(row));
          }
@@ -1897,7 +1930,7 @@ public class PrintingService
             {
                throw new PrintingException(409, "Job already reached the device; inspect or cancel its Windows spooler job");
             }
-            update(connection, "UPDATE printing_job SET status='FAILED', message=? WHERE id=?", CANCELED_BEFORE_DISPATCH, jobId);
+            update(connection, "UPDATE printing_job SET status='FAILED', message=?, modify_date=? WHERE id=?", CANCELED_BEFORE_DISPATCH, PrintingTimes.now(), jobId);
             connection.commit();
             realtimeBus.publish(tenantId, deviceId);
             return new JSONObject().put("accepted", true);
@@ -1938,7 +1971,9 @@ public class PrintingService
                connection.commit();
                return new JSONObject().put("job", JSONObject.NULL);
             }
-            List<JSONObject> candidates = query(connection, "SELECT j." + JOB_COLUMNS.replace(", ", ", j.") + " FROM printing_job j JOIN printing_printer p ON p.device_id=j.device_id AND p.printer_id=j.printer_id WHERE j.tenant_id=? AND j.device_id=? AND p.enabled=1 AND p.available=1 AND p.removed_at IS NULL AND j.status IN ('QUEUED','CLAIMED') AND ((j.format='PDF' AND p.formats LIKE '%\"PDF\"%') OR (j.format='ZPL' AND p.formats LIKE '%\"ZPL\"%'))" + (authorizedJobId == null ? "" : " AND j.id=?") + " ORDER BY j.created_at, j.id LIMIT 1", authorizedJobId == null ? new Object[] { tenantId, deviceId } : new Object[] { tenantId, deviceId, authorizedJobId });
+            // The oldest job first, by its creation date-time; a job queued through a node of the previous version gets its date-time from its text here.
+            syncQueue(connection, deviceId);
+            List<JSONObject> candidates = query(connection, "SELECT j." + JOB_COLUMNS.replace(", ", ", j.") + " FROM printing_job j JOIN printing_printer p ON p.device_id=j.device_id AND p.printer_id=j.printer_id WHERE j.tenant_id=? AND j.device_id=? AND p.enabled=1 AND p.available=1 AND p.removed_at IS NULL AND j.status IN ('QUEUED','CLAIMED') AND ((j.format='PDF' AND p.formats LIKE '%\"PDF\"%') OR (j.format='ZPL' AND p.formats LIKE '%\"ZPL\"%'))" + (authorizedJobId == null ? "" : " AND j.id=?") + " ORDER BY j.created_time, j.id LIMIT 1", authorizedJobId == null ? new Object[] { tenantId, deviceId } : new Object[] { tenantId, deviceId, authorizedJobId });
             if(candidates.isEmpty())
             {
                connection.commit();
@@ -1952,7 +1987,7 @@ public class PrintingService
             }
             if("QUEUED".equals(selected.getString("status")))
             {
-               update(connection, "UPDATE printing_job SET status='CLAIMED' WHERE id=?", selected.getString("id"));
+               update(connection, "UPDATE printing_job SET status='CLAIMED', modify_date=? WHERE id=?", PrintingTimes.now(), selected.getString("id"));
                selected.put("status", "CLAIMED");
             }
             connection.commit();
@@ -2070,13 +2105,15 @@ public class PrintingService
             {
                throw new PrintingException(409, "Invalid state transition");
             }
-            String eventTime = Instant.now().toString();
-            update(connection, "INSERT INTO printing_event (id, job_id, status, event_json, created_at, event_origin) VALUES (?, ?, ?, ?, ?, 'DEVICE_OBSERVATION')", eventId, jobId, status, event.toString(), eventTime);
+            Instant observed = Instant.now();
+            String eventTime = observed.toString();
+            LocalDateTime stamp = PrintingTimes.column(observed);
+            update(connection, "INSERT INTO printing_event (id, job_id, status, event_json, created_at, created_time, event_origin, create_date, modify_date) VALUES (?, ?, ?, ?, ?, ?, 'DEVICE_OBSERVATION', ?, ?)", eventId, jobId, status, event.toString(), eventTime, stamp, stamp, stamp);
             if(Set.of("SPOOLED", "SPOOLER_COMPLETED").contains(status))
             {
-               update(connection, "UPDATE printing_job SET completed_at=? WHERE id=?", eventTime, jobId);
+               update(connection, "UPDATE printing_job SET completed_at=?, completed_time=?, modify_date=? WHERE id=?", eventTime, stamp, stamp, jobId);
             }
-            update(connection, "UPDATE printing_job SET status=?, message=?, spooler_job_id=? WHERE id=?", status, message, spooler == null ? row.optString("spooler_job_id") : spooler, jobId);
+            update(connection, "UPDATE printing_job SET status=?, message=?, spooler_job_id=?, modify_date=? WHERE id=?", status, message, spooler == null ? row.optString("spooler_job_id") : spooler, stamp, jobId);
             connection.commit();
             realtimeBus.publish(tenantId, deviceId);
          }
@@ -2141,6 +2178,8 @@ public class PrintingService
       try(Connection connection = dataSource.getConnection())
       {
          requireDevice(connection, deviceId);
+         // Native inventory authorization reads this station's removed printers through QQQ, by the removal date-time: bring it up to the text a node of the previous version may have written.
+         PrintingTimes.sync(connection, PrintingTimes.PRINTER, "tenant_id=? AND device_id=?", tenantId, deviceId);
          String sql = "SELECT * FROM printing_printer WHERE tenant_id=? AND device_id=? AND removed_at IS NULL";
          List<JSONObject> rows = name == null ? query(connection, sql + " ORDER BY name,id LIMIT ?", tenantId, deviceId, limit + 1)
             : query(connection, sql + " AND (name>? OR (name=? AND id>?)) ORDER BY name,id LIMIT ?", tenantId, deviceId, name, name, id, limit + 1);
@@ -2216,9 +2255,20 @@ public class PrintingService
       {
          JSONArray result = new JSONArray();
          String sql = "SELECT " + JOB_COLUMNS + " FROM printing_job WHERE tenant_id=?";
-         List<JSONObject> rows = created == null
-            ? query(connection, sql + " ORDER BY created_at DESC, id DESC LIMIT ?", tenantId, limit + 1)
-            : query(connection, sql + " AND (created_at<? OR (created_at=? AND id<?)) ORDER BY created_at DESC, id DESC LIMIT ?", tenantId, created, created, id, limit + 1);
+         // Newest first by the creation date-time. Jobs a node of the previous version wrote get theirs from their text first, so no page skips one.
+         PrintingTimes.sync(connection, PrintingTimes.JOB, "tenant_id=? AND created_time IS NULL", tenantId);
+         List<JSONObject> rows;
+         if(created == null)
+         {
+            rows = query(connection, sql + " ORDER BY created_time DESC, id DESC LIMIT ?", tenantId, limit + 1);
+         }
+         else
+         {
+            // The cursor names its job; the page continues after that job's stored date-time, and after the cursor's own time when the job is not there.
+            List<JSONObject> cursorJob = query(connection, "SELECT created_time FROM printing_job WHERE tenant_id=? AND id=?", tenantId, id);
+            Object after = cursorJob.isEmpty() || cursorJob.getFirst().isNull("created_time") ? PrintingTimes.column(created) : cursorJob.getFirst().get("created_time");
+            rows = query(connection, sql + " AND (created_time<? OR (created_time=? AND id<?)) ORDER BY created_time DESC, id DESC LIMIT ?", tenantId, after, after, id, limit + 1);
+         }
          for(JSONObject row : rows.subList(0, Math.min(limit, rows.size())))
          {
             result.put(job(row));
@@ -2455,19 +2505,22 @@ public class PrintingService
       {
          return 0;
       }
-      String cutoff = Instant.now().minusSeconds(policy.days() * 86400L).toString();
+      LocalDateTime cutoff = PrintingTimes.column(Instant.now().minusSeconds(policy.days() * 86400L));
       {
          PrintingAdmission.initializeTenant(connection, tenantId);
          connection.setAutoCommit(false);
          try
          {
-            List<JSONObject> rows = query(connection, "SELECT id FROM printing_job WHERE tenant_id=? AND content_available=1 AND status IN ('SPOOLED','SPOOLER_COMPLETED') AND completed_at<? ORDER BY completed_at, id LIMIT ?", tenantId, cutoff, policy.batchSize());
+            syncCompleted(connection);
+            List<JSONObject> rows = query(connection, "SELECT id FROM printing_job WHERE tenant_id=? AND content_available=1 AND status IN ('SPOOLED','SPOOLER_COMPLETED') AND completed_time<? ORDER BY completed_time, id LIMIT ?", tenantId, cutoff, policy.batchSize());
             int purged = 0;
             for(JSONObject row : rows)
             {
                renewRetentionLease(connection, leaseToken);
                PrintingAdmission.lock(connection, tenantId);
-               List<JSONObject> locked = query(connection, "SELECT id, device_id, content_length, format, content_storage_table, content_reference, content_binding FROM printing_job WHERE tenant_id=? AND id=? AND content_available=1 AND status IN ('SPOOLED','SPOOLER_COMPLETED') AND completed_at<? FOR UPDATE", tenantId, row.getString("id"), cutoff);
+               // A node of the previous version may have recorded a later completion as text since this job was selected: the document is kept until that time is old enough too.
+               PrintingTimes.sync(connection, PrintingTimes.JOB, "tenant_id=? AND id=?", tenantId, row.getString("id"));
+               List<JSONObject> locked = query(connection, "SELECT id, device_id, content_length, format, content_storage_table, content_reference, content_binding FROM printing_job WHERE tenant_id=? AND id=? AND content_available=1 AND status IN ('SPOOLED','SPOOLER_COMPLETED') AND completed_time<? FOR UPDATE", tenantId, row.getString("id"), cutoff);
                if(locked.isEmpty())
                {
                   continue;
@@ -2478,7 +2531,7 @@ public class PrintingService
                   verifyStoredReference(document);
                   documentStorage.delete(document.getString("content_storage_table"), document.getString("content_reference"));
                }
-               int changed = update(connection, "UPDATE printing_job SET content_base64=NULL, content_available=0 WHERE tenant_id=? AND id=? AND content_available=1 AND status IN ('SPOOLED','SPOOLER_COMPLETED') AND completed_at<?", tenantId, row.getString("id"), cutoff);
+               int changed = update(connection, "UPDATE printing_job SET content_base64=NULL, content_available=0, modify_date=? WHERE tenant_id=? AND id=? AND content_available=1 AND status IN ('SPOOLED','SPOOLER_COMPLETED') AND completed_time<?", PrintingTimes.now(), tenantId, row.getString("id"), cutoff);
                if(changed == 1)
                {
                   PrintingAdmission.release(connection, tenantId, document.getString("device_id"), document.getLong("content_length"));
@@ -2522,8 +2575,9 @@ public class PrintingService
       try(Connection connection = dataSource.getConnection())
       {
          JSONObject row = query(connection, "SELECT * FROM printing_settings WHERE tenant_id=?", tenantId).getFirst();
-         String cutoff = Instant.now().minusSeconds(row.getInt("retention_days") * 86400L).toString();
-         long backlog = query(connection, "SELECT COUNT(*) AS total FROM printing_job WHERE tenant_id=? AND content_available=1 AND status IN ('SPOOLED','SPOOLER_COMPLETED') AND completed_at<?", tenantId, cutoff).getFirst().getLong("total");
+         LocalDateTime cutoff = PrintingTimes.column(Instant.now().minusSeconds(row.getInt("retention_days") * 86400L));
+         syncCompleted(connection);
+         long backlog = query(connection, "SELECT COUNT(*) AS total FROM printing_job WHERE tenant_id=? AND content_available=1 AND status IN ('SPOOLED','SPOOLER_COMPLETED') AND completed_time<?", tenantId, cutoff).getFirst().getLong("total");
          JSONObject result = new JSONObject().put("days", row.getInt("retention_days")).put("enabled", row.getInt("retention_enabled") == 1)
             .put("batchSize", row.optInt("retention_batch_size", defaultRetentionPolicy.batchSize())).put("lastRunAt", row.optString("last_run_at")).put("lastRunCount", row.optInt("last_run_count", 0))
             .put("lastRunError", row.optString("last_run_error")).put("eligibleBacklog", backlog);
@@ -2558,7 +2612,7 @@ public class PrintingService
       ensureRetentionSettings();
       try(Connection connection = dataSource.getConnection())
       {
-         update(connection, "UPDATE printing_settings SET retention_days=?, retention_enabled=?, retention_batch_size=? WHERE tenant_id=?", days, enabled ? 1 : 0, batchSize, tenantId);
+         update(connection, "UPDATE printing_settings SET retention_days=?, retention_enabled=?, retention_batch_size=?, modify_date=? WHERE tenant_id=?", days, enabled ? 1 : 0, batchSize, PrintingTimes.now(), tenantId);
       }
    }
 
@@ -2575,7 +2629,8 @@ public class PrintingService
          {
             try
             {
-               update(connection, "INSERT INTO printing_settings (tenant_id, retention_days, retention_enabled) VALUES (?, ?, ?)", tenantId, defaultRetentionPolicy.days(), defaultRetentionPolicy.enabled() ? 1 : 0);
+               LocalDateTime stamp = PrintingTimes.now();
+               update(connection, "INSERT INTO printing_settings (tenant_id, retention_days, retention_enabled, create_date, modify_date) VALUES (?, ?, ?, ?, ?)", tenantId, defaultRetentionPolicy.days(), defaultRetentionPolicy.enabled() ? 1 : 0, stamp, stamp);
             }
             catch(SQLException exception)
             {
@@ -2602,7 +2657,11 @@ public class PrintingService
       String token = UUID.randomUUID().toString();
       try(Connection connection = dataSource.getConnection())
       {
-         if(update(connection, "UPDATE printing_settings SET lease_token=?, lease_expires_at=? WHERE tenant_id=? AND (lease_expires_at IS NULL OR lease_expires_at<?)", token, Instant.now().plusSeconds(3600).toString(), tenantId, Instant.now().toString()) == 0)
+         // A lease a node of the previous version holds is known by its text only: the date-time column is brought up to it before the lease is contended.
+         PrintingTimes.sync(connection, PrintingTimes.SETTINGS, "tenant_id=?", tenantId);
+         Instant acquired = Instant.now();
+         Instant leased = acquired.plusSeconds(3600);
+         if(update(connection, "UPDATE printing_settings SET lease_token=?, lease_expires_at=?, lease_expires_time=?, modify_date=? WHERE tenant_id=? AND (lease_expires_time IS NULL OR lease_expires_time<?)", token, leased.toString(), PrintingTimes.column(leased), PrintingTimes.column(acquired), tenantId, PrintingTimes.column(acquired)) == 0)
          {
             return 0;
          }
@@ -2614,7 +2673,9 @@ public class PrintingService
             purgeCompletedContent(connection, policy, progress, token);
             if(policy.enabled())
             {
-               List<JSONObject> orphans = query(connection, "SELECT id FROM printing_document_orphan WHERE tenant_id=? AND created_at<? ORDER BY created_at,id LIMIT ?", tenantId, Instant.now().minusSeconds(3600).toString(), Math.max(0, policy.batchSize() - progress[0]));
+               PrintingTimes.sync(connection, PrintingTimes.ORPHAN, "tenant_id=?", tenantId);
+               connection.commit();
+               List<JSONObject> orphans = query(connection, "SELECT id FROM printing_document_orphan WHERE tenant_id=? AND created_time<? ORDER BY created_time,id LIMIT ?", tenantId, PrintingTimes.column(Instant.now().minusSeconds(3600)), Math.max(0, policy.batchSize() - progress[0]));
                for(JSONObject orphan : orphans)
                {
                   renewRetentionLease(connection, token);
@@ -2622,7 +2683,8 @@ public class PrintingService
                }
                progress[0] += purgeRemoved(connection, Math.max(0, policy.batchSize() - progress[0]), token);
             }
-            update(connection, "UPDATE printing_settings SET last_run_at=?, last_run_count=?, last_run_error='', lease_token=NULL, lease_expires_at=NULL WHERE tenant_id=? AND lease_token=?", Instant.now().toString(), progress[0], tenantId, token);
+            Instant finished = Instant.now();
+            update(connection, "UPDATE printing_settings SET last_run_at=?, last_run_time=?, last_run_count=?, last_run_error='', lease_token=NULL, lease_expires_at=NULL, lease_expires_time=NULL, modify_date=? WHERE tenant_id=? AND lease_token=?", finished.toString(), PrintingTimes.column(finished), progress[0], PrintingTimes.column(finished), tenantId, token);
             connection.commit();
             return progress[0];
          }
@@ -2630,7 +2692,8 @@ public class PrintingService
          {
             connection.rollback();
             connection.setAutoCommit(true);
-            update(connection, "UPDATE printing_settings SET last_run_at=?, last_run_count=?, last_run_error=?, lease_token=NULL, lease_expires_at=NULL WHERE tenant_id=? AND lease_token=?", Instant.now().toString(), progress[0], "Cleanup failed; retained references will be retried. Check host diagnostics.", tenantId, token);
+            Instant failed = Instant.now();
+            update(connection, "UPDATE printing_settings SET last_run_at=?, last_run_time=?, last_run_count=?, last_run_error=?, lease_token=NULL, lease_expires_at=NULL, lease_expires_time=NULL, modify_date=? WHERE tenant_id=? AND lease_token=?", failed.toString(), PrintingTimes.column(failed), progress[0], "Cleanup failed; retained references will be retried. Check host diagnostics.", PrintingTimes.column(failed), tenantId, token);
             throw exception;
          }
       }
@@ -2653,14 +2716,18 @@ public class PrintingService
       }
       int printers = 0;
       int devices = 0;
+      // Oldest removal first, by the removal date-time. Whether a row is removed at all is still read from the text, which every running version keeps: a row is purged only when both say so.
+      PrintingTimes.sync(connection, PrintingTimes.PRINTER, "tenant_id=? AND (removed_at IS NOT NULL OR removed_time IS NOT NULL)", tenantId);
+      PrintingTimes.sync(connection, PrintingTimes.DEVICE, "tenant_id=? AND (removed_at IS NOT NULL OR removed_time IS NOT NULL)", tenantId);
+      connection.commit();
       String unreferencedPrinter = " AND NOT EXISTS (SELECT 1 FROM printing_job j WHERE j.printer_row_id=printing_printer.id OR (j.device_id=printing_printer.device_id AND j.printer_id=printing_printer.printer_id))";
-      for(JSONObject row : query(connection, "SELECT id FROM printing_printer WHERE tenant_id=? AND removed_at IS NOT NULL" + unreferencedPrinter + " ORDER BY removed_at, id LIMIT ?", tenantId, limit))
+      for(JSONObject row : query(connection, "SELECT id FROM printing_printer WHERE tenant_id=? AND removed_at IS NOT NULL AND removed_time IS NOT NULL" + unreferencedPrinter + " ORDER BY removed_time, id LIMIT ?", tenantId, limit))
       {
          renewRetentionLease(connection, token);
          printers += update(connection, "DELETE FROM printing_printer WHERE tenant_id=? AND id=? AND removed_at IS NOT NULL" + unreferencedPrinter, tenantId, row.getString("id"));
       }
       String unreferencedDevice = " AND NOT EXISTS (SELECT 1 FROM printing_job j WHERE j.device_id=printing_device.id) AND NOT EXISTS (SELECT 1 FROM printing_printer p WHERE p.device_id=printing_device.id)";
-      for(JSONObject row : query(connection, "SELECT id FROM printing_device WHERE tenant_id=? AND removed_at IS NOT NULL" + unreferencedDevice + " ORDER BY removed_at, id LIMIT ?", tenantId, Math.max(0, limit - printers)))
+      for(JSONObject row : query(connection, "SELECT id FROM printing_device WHERE tenant_id=? AND removed_at IS NOT NULL AND removed_time IS NOT NULL" + unreferencedDevice + " ORDER BY removed_time, id LIMIT ?", tenantId, Math.max(0, limit - printers)))
       {
          renewRetentionLease(connection, token);
          if(query(connection, "SELECT id FROM printing_device WHERE tenant_id=? AND id=? AND removed_at IS NOT NULL" + unreferencedDevice, tenantId, row.getString("id")).isEmpty())
@@ -2689,7 +2756,9 @@ public class PrintingService
    {
       if(token != null)
       {
-         if(update(connection, "UPDATE printing_settings SET lease_expires_at=? WHERE tenant_id=? AND lease_token=?", Instant.now().plusSeconds(3600).toString(), tenantId, token) == 0)
+         Instant renewed = Instant.now();
+         Instant leased = renewed.plusSeconds(3600);
+         if(update(connection, "UPDATE printing_settings SET lease_expires_at=?, lease_expires_time=?, modify_date=? WHERE tenant_id=? AND lease_token=?", leased.toString(), PrintingTimes.column(leased), PrintingTimes.column(renewed), tenantId, token) == 0)
          {
             throw new SQLException("Printing cleanup lease was lost");
          }
@@ -2765,7 +2834,9 @@ public class PrintingService
     ***************************************************************************/
    private void reserveUpload(Connection connection, String id, String table, String reference, String binding, String deviceId, int contentLength, String key) throws SQLException
    {
-      update(connection, "INSERT INTO printing_document_orphan (id, tenant_id, storage_table, reference, binding, created_at, device_id, content_length, idempotency_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", id, tenantId, table, reference, binding, Instant.now().toString(), deviceId, contentLength, key);
+      Instant reserved = Instant.now();
+      LocalDateTime stamp = PrintingTimes.column(reserved);
+      update(connection, "INSERT INTO printing_document_orphan (id, tenant_id, storage_table, reference, binding, created_at, created_time, device_id, content_length, idempotency_key, create_date, modify_date) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", id, tenantId, table, reference, binding, reserved.toString(), stamp, deviceId, contentLength, key, stamp, stamp);
    }
 
 
@@ -2814,6 +2885,87 @@ public class PrintingService
             throw exception;
          }
       }
+   }
+
+
+
+   /***************************************************************************
+    ** The station and command screens derive a status from the date-time fields
+    ** (last contact, expiry) of the rows QQQ has read. A row a node of the
+    ** previous version wrote last has those times in its text only, and a screen
+    ** read must not write, so this reads what the date-time columns of exactly
+    ** these rows of this tenant hold once brought up to their text: for each row
+    ** id, the value of each date-time field.
+    ***************************************************************************/
+   java.util.Map<String, java.util.Map<String, @Nullable Instant>> currentTimes(PrintingTimes.Columns columns, List<String> ids) throws SQLException
+   {
+      java.util.Map<String, java.util.Map<String, @Nullable Instant>> result = new java.util.HashMap<>();
+      try(Connection connection = dataSource.getConnection())
+      {
+         for(int first = 0; first < ids.size(); first += 200)
+         {
+            List<String> page = ids.subList(first, Math.min(first + 200, ids.size()));
+            Object[] values = new Object[page.size() + 1];
+            values[0] = tenantId;
+            for(int index = 0; index < page.size(); index++)
+            {
+               values[index + 1] = page.get(index);
+            }
+            StringBuilder select = new StringBuilder("SELECT id");
+            for(String stem : columns.stems())
+            {
+               select.append(", ").append(stem).append("_at");
+            }
+            for(JSONObject row : query(connection, select + " FROM " + columns.table() + " WHERE tenant_id=? AND id IN (" + "?,".repeat(page.size() - 1) + "?)", values))
+            {
+               result.put(row.getString("id"), PrintingTimes.current(columns, row));
+            }
+         }
+      }
+      return result;
+   }
+
+
+
+   /***************************************************************************
+    ** The Printing home counts and lists by date-time windows through QQQ:
+    ** stations by last contact, commands by creation and expiry, jobs by
+    ** creation. Bring those columns up to their text first: every station of the
+    ** tenant (a station's last contact is rewritten on every heartbeat), and
+    ** every printer, command and job that has no date-time yet.
+    ***************************************************************************/
+   void syncScreens() throws SQLException
+   {
+      try(Connection connection = dataSource.getConnection())
+      {
+         PrintingTimes.sync(connection, PrintingTimes.DEVICE, "tenant_id=?", tenantId);
+         PrintingTimes.sync(connection, PrintingTimes.PRINTER, "tenant_id=? AND last_seen_time IS NULL", tenantId);
+         PrintingTimes.sync(connection, PrintingTimes.COMMAND, "tenant_id=? AND (created_time IS NULL OR expires_time IS NULL)", tenantId);
+         PrintingTimes.sync(connection, PrintingTimes.JOB, "tenant_id=? AND created_time IS NULL", tenantId);
+      }
+   }
+
+
+
+   /***************************************************************************
+    ** The queue of a station is ordered by the creation date-time. A job a node
+    ** of the previous version queued has that time as text only; give it its
+    ** date-time before the queue is read.
+    ***************************************************************************/
+   private void syncQueue(Connection connection, String deviceId) throws SQLException
+   {
+      PrintingTimes.sync(connection, PrintingTimes.JOB, "tenant_id=? AND device_id=? AND status IN ('QUEUED','CLAIMED') AND created_time IS NULL", tenantId, deviceId);
+   }
+
+
+
+   /***************************************************************************
+    ** Retention reads the completion date-time. A job a node of the previous
+    ** version completed has that time as text only; give it its date-time.
+    ***************************************************************************/
+   private void syncCompleted(Connection connection) throws SQLException
+   {
+      PrintingTimes.sync(connection, PrintingTimes.JOB, "tenant_id=? AND content_available=1 AND status IN ('SPOOLED','SPOOLER_COMPLETED') AND completed_time IS NULL AND completed_at IS NOT NULL", tenantId);
    }
 
 
@@ -2869,7 +3021,9 @@ public class PrintingService
                JSONObject row = new JSONObject();
                for(int index = 1; index <= rows.getMetaData().getColumnCount(); index++)
                {
-                  row.put(rows.getMetaData().getColumnLabel(index).toLowerCase(java.util.Locale.ROOT), rows.getObject(index));
+                  // A date-time column is read as the UTC wall time it holds, never through java.sql.Timestamp and the time zone of the JVM.
+                  boolean dateTime = rows.getMetaData().getColumnType(index) == java.sql.Types.TIMESTAMP;
+                  row.put(rows.getMetaData().getColumnLabel(index).toLowerCase(java.util.Locale.ROOT), dateTime ? rows.getObject(index, LocalDateTime.class) : rows.getObject(index));
                }
                result.add(row);
             }
@@ -2951,7 +3105,7 @@ public class PrintingService
       String name = profile.isNull(nameKey) ? null : optionalText(profile.getString(nameKey), nameKey, 512).strip();
       String description = profile.isNull("description") ? null : optionalText(profile.getString("description"), "description", 4096);
       String location = profile.isNull("location") ? null : optionalText(profile.getString("location"), "location", 512).strip();
-      update(connection, "UPDATE " + table + " SET display_name=COALESCE(?,display_name), description=COALESCE(?,description), location=COALESCE(?,location), name=COALESCE(NULLIF(COALESCE(?,display_name),'')," + physicalColumn + ") WHERE id=? AND tenant_id=?", name, description, location, name, id, tenantId);
+      update(connection, "UPDATE " + table + " SET display_name=COALESCE(?,display_name), description=COALESCE(?,description), location=COALESCE(?,location), name=COALESCE(NULLIF(COALESCE(?,display_name),'')," + physicalColumn + "), modify_date=? WHERE id=? AND tenant_id=?", name, description, location, name, PrintingTimes.now(), id, tenantId);
    }
 
 

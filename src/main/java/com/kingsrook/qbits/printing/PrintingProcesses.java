@@ -155,7 +155,7 @@ public class PrintingProcesses implements BackendStep
    private static QFieldMetaData deviceField()
    {
       return field("deviceId", PrintingNames.STATION).withPossibleValueSourceName(PrintingTables.DEVICE)
-         .withPossibleValueSourceFilter(new QQueryFilter(new QFilterCriteria("removed_at", QCriteriaOperator.IS_BLANK)));
+         .withPossibleValueSourceFilter(new QQueryFilter(new QFilterCriteria("removed_time", QCriteriaOperator.IS_BLANK)));
    }
 
 
@@ -166,7 +166,7 @@ public class PrintingProcesses implements BackendStep
    private static QFieldMetaData printerField(@Nullable String format)
    {
       QQueryFilter filter = new QQueryFilter(new QFilterCriteria("device_id", QCriteriaOperator.EQUALS, "${input.deviceId}"))
-         .withCriteria(new QFilterCriteria("removed_at", QCriteriaOperator.IS_BLANK));
+         .withCriteria(new QFilterCriteria("removed_time", QCriteriaOperator.IS_BLANK));
       if(format != null)
       {
          filter.withCriteria(new QFilterCriteria("enabled", QCriteriaOperator.EQUALS, 1));

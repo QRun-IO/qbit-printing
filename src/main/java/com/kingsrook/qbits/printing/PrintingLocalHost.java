@@ -248,7 +248,9 @@ public class PrintingLocalHost extends AbstractQQQApplication
                table.withBackendDetails(new RDBMSTableBackendDetails().withTableName(uppercase ? table.getName().toUpperCase(Locale.ROOT) : table.getName()));
                for(var field : table.getFields().values())
                {
-                  field.withBackendName(uppercase ? field.getName().toUpperCase(Locale.ROOT) : field.getName());
+                  // A field that names its column keeps it (createDate is the column create_date); every other column is named as its field.
+                  String column = field.getBackendName() == null || field.getBackendName().isBlank() ? field.getName() : field.getBackendName();
+                  field.withBackendName(uppercase ? column.toUpperCase(Locale.ROOT) : column);
                }
             }
          }

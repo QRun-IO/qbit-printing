@@ -271,8 +271,8 @@ class PrintingUiApiTest
       var backend = (com.kingsrook.qqq.backend.module.rdbms.model.metadata.RDBMSBackendMetaData) f.instance().getBackend(f.instance().getTable(PrintingTables.JOB).getBackendName());
       try(var connection = new DriverDataSource(backend.getJdbcUrl(), "sa", "").getConnection())
       {
-         PrintingService.update(connection, "UPDATE printing_job SET created_at=? WHERE id=?", "2026-01-02T00:00:00Z", newer);
-         PrintingService.update(connection, "UPDATE printing_job SET created_at=? WHERE id=?", "2026-01-01T00:00:00Z", older);
+         PrintingService.update(connection, "UPDATE printing_job SET created_at=?, created_time=? WHERE id=?", "2026-01-02T00:00:00Z", PrintingTimes.column("2026-01-02T00:00:00Z"), newer);
+         PrintingService.update(connection, "UPDATE printing_job SET created_at=?, created_time=? WHERE id=?", "2026-01-01T00:00:00Z", PrintingTimes.column("2026-01-01T00:00:00Z"), older);
       }
       assertEquals(older, PrintingAgentAuthorization.claim(f.device()).getJSONObject("job").getString("jobId"));
       f.service().event(f.device(), older, new JSONObject().put("eventId", "received-old").put("status", "RECEIVED"));

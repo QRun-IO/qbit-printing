@@ -144,8 +144,8 @@ class PrintingOperatorReadTest
    {
       var fixture = PrintingProcessesTest.fixture();
       String job = submit(fixture.service(), fixture.device());
-      Set<String> reviewed = Set.of("id", "tenant_id", "device_id", "printer_row_id", "title", "format", "content_hash", "content_length", "options_json", "idempotency_key", "created_at", "created_time",
-         "status", "message", "spooler_job_id", "device_name", "computer_name", "printer_name", "queue_name");
+      Set<String> reviewed = Set.of("id", "tenant_id", "device_id", "printer_row_id", "title", "format", "content_hash", "content_length", "options_json", "idempotency_key", "created_time", "completed_time",
+         "status", "message", "spooler_job_id", "device_name", "computer_name", "printer_name", "queue_name", "createDate", "modifyDate");
       assertEquals(reviewed, fixture.instance().getTable(PrintingTables.JOB).getFields().keySet());
       QRecord administrators = get(PrintingTables.JOB, job);
       signIn(fixture, "tenant-a", "printing_operator");

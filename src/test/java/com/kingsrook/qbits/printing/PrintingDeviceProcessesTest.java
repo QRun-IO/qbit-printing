@@ -160,12 +160,12 @@ class PrintingDeviceProcessesTest
       new PrintingDeviceProcesses.Load().runOnePage(input, new RunBackendStepOutput());
       fixture.service().removeDevice(fixture.device());
       QRecord device = get(PrintingTables.DEVICE, fixture.device());
-      assertFalse(device.getValueString("revoked_at").isBlank());
-      assertFalse(device.getValueString("removed_at").isBlank());
+      assertFalse(device.getValueString("revoked_time").isBlank());
+      assertFalse(device.getValueString("removed_time").isBlank());
       assertEquals(0, device.getValueInteger("enabled"));
       assertEquals(List.of(fixture.otherDevice()), fixture.service().devices().toList().stream().map(row -> ((Map<?, ?>) row).get("deviceId")).toList());
       QRecord printer = get(PrintingTables.PRINTER, fixture.printerId());
-      assertFalse(printer.getValueString("removed_at").isBlank());
+      assertFalse(printer.getValueString("removed_time").isBlank());
       assertEquals(0, printer.getValueInteger("enabled"));
       assertEquals(0, printer.getValueInteger("available"));
       assertEquals(404, assertThrows(PrintingException.class, () -> fixture.service().printers(fixture.device())).getStatus());
@@ -177,8 +177,8 @@ class PrintingDeviceProcessesTest
       assertEquals("REVOKE", commands.getJSONObject(0).getString("action"));
       fixture.service().removeDevice(fixture.device());
       assertEquals(1, fixture.service().deviceCommandsPage(fixture.device(), 50, null).getJSONArray("commands").length());
-      assertEquals(device.getValueString("removed_at"), get(PrintingTables.DEVICE, fixture.device()).getValueString("removed_at"));
-      QueryInput visible = new QueryInput().withTableName(PrintingTables.DEVICE).withFilter(new QQueryFilter().withCriteria("removed_at", QCriteriaOperator.IS_BLANK));
+      assertEquals(device.getValueString("removed_time"), get(PrintingTables.DEVICE, fixture.device()).getValueString("removed_time"));
+      QueryInput visible = new QueryInput().withTableName(PrintingTables.DEVICE).withFilter(new QQueryFilter().withCriteria("removed_time", QCriteriaOperator.IS_BLANK));
       assertEquals(List.of(fixture.otherDevice()), new QueryAction().execute(visible).getRecords().stream().map(row -> row.getValueString("id")).toList());
       RunBackendStepInput revokedOnly = prepared(PrintingDeviceProcesses.Action.REVOKE, fixture.otherDevice());
       revokedOnly.addValue(PrintingDeviceProcesses.CONFIRM, true);
@@ -289,8 +289,8 @@ class PrintingDeviceProcessesTest
    void statusDistinguishesPresenceDesiredStateAndObservedRevision()
    {
       Instant now = Instant.parse("2026-10-31T12:00:00Z");
-      QRecord row = new QRecord().withValue("enabled", 1).withValue("last_seen_at", now.minusSeconds(120).toString())
-         .withValue("control_last_poll_at", now.minusSeconds(2).toString()).withValue("control_version", 1)
+      QRecord row = new QRecord().withValue("enabled", 1).withValue("last_seen_time", now.minusSeconds(120).toString())
+         .withValue("control_last_poll_time", now.minusSeconds(2).toString()).withValue("control_version", 1)
          .withValue("control_revision", 3L).withValue("control_applied_revision", 2L);
       assertEquals("ONLINE", PrintingDeviceStatus.presence(row, now));
       assertEquals("PENDING", PrintingDeviceStatus.application(row));
@@ -304,9 +304,9 @@ class PrintingDeviceProcessesTest
       assertEquals("REVOKED", PrintingDeviceStatus.presence(row, now));
       row.setValue("enabled", 1);
       row.setValue("connection_state", "CONNECTED");
-      row.setValue("control_last_poll_at", "malformed");
+      row.setValue("control_last_poll_time", "malformed");
       assertEquals("OFFLINE", PrintingDeviceStatus.presence(row, now));
-      row.setValue("last_seen_at", now.plusSeconds(120).toString());
+      row.setValue("last_seen_time", now.plusSeconds(120).toString());
       assertEquals("UNKNOWN", PrintingDeviceStatus.presence(row, now));
    }
 

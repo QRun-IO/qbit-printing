@@ -24,6 +24,7 @@ package com.kingsrook.qbits.printing;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.time.Instant;
+import java.time.LocalDateTime;
 import java.util.Set;
 import org.jspecify.annotations.Nullable;
 
@@ -50,8 +51,10 @@ final class PrintingAdmission
 
    /***************************************************************************
     ** Add accounting without purging old payloads or assuming unknown bytes zero.
+    ** A tenant's counters are seeded by initializeTenant, once the columns every
+    ** row of this version carries exist.
     ***************************************************************************/
-   static void initialize(Connection connection, String tenant) throws SQLException
+   static void initialize(Connection connection) throws SQLException
    {
       for(String sql : new String[] {
          "ALTER TABLE printing_document_orphan ADD COLUMN IF NOT EXISTS device_id VARCHAR(36)",
@@ -71,7 +74,6 @@ final class PrintingAdmission
       {
          execute(connection, sql);
       }
-      initializeTenant(connection, tenant);
    }
 
 
@@ -86,7 +88,8 @@ final class PrintingAdmission
       {
          try
          {
-            execute(connection, "INSERT INTO printing_resource_usage VALUES (?, '', 0)", tenant);
+            LocalDateTime stamp = PrintingTimes.now();
+            execute(connection, "INSERT INTO printing_resource_usage (tenant_id, device_id, retained_bytes, create_date, modify_date) VALUES (?, '', 0, ?, ?)", tenant, stamp, stamp);
          }
          catch(SQLException exception)
          {
@@ -103,11 +106,16 @@ final class PrintingAdmission
             lock(connection, tenant);
             long bytes = number(connection, "SELECT COALESCE(SUM(content_length),0) FROM printing_job WHERE tenant_id=? AND content_available=1", tenant)
                + orphanBytes(connection, tenant, null);
-            execute(connection, "UPDATE printing_resource_usage SET retained_bytes=? WHERE tenant_id=? AND device_id=''", bytes, tenant);
-            execute(connection, "INSERT INTO printing_resource_usage (tenant_id,device_id,retained_bytes) SELECT d.tenant_id,d.id,COALESCE((SELECT SUM(j.content_length) FROM printing_job j WHERE j.tenant_id=d.tenant_id AND j.device_id=d.id AND j.content_available=1),0)+COALESCE((SELECT SUM(COALESCE(o.content_length,20971520)) FROM printing_document_orphan o WHERE o.tenant_id=d.tenant_id AND o.device_id=d.id AND NOT EXISTS(SELECT 1 FROM printing_job j WHERE j.id=o.id)),0) FROM printing_device d WHERE d.tenant_id=?", tenant);
-            String cutoff = Instant.now().minusSeconds(3600).toString();
-            execute(connection, "INSERT INTO printing_admission_event SELECT id,tenant_id,device_id,created_at FROM printing_job WHERE tenant_id=? AND created_at>=?", tenant, cutoff);
-            execute(connection, "INSERT INTO printing_admission_event SELECT o.id,o.tenant_id,o.device_id,o.created_at FROM printing_document_orphan o WHERE o.tenant_id=? AND o.created_at>=? AND NOT EXISTS(SELECT 1 FROM printing_admission_event a WHERE a.id=o.id)", tenant, cutoff);
+            LocalDateTime stamp = PrintingTimes.now();
+            execute(connection, "UPDATE printing_resource_usage SET retained_bytes=?, modify_date=? WHERE tenant_id=? AND device_id=''", bytes, stamp, tenant);
+            execute(connection, "INSERT INTO printing_resource_usage (tenant_id,device_id,retained_bytes,create_date,modify_date) SELECT d.tenant_id,d.id,COALESCE((SELECT SUM(j.content_length) FROM printing_job j WHERE j.tenant_id=d.tenant_id AND j.device_id=d.id AND j.content_available=1),0)+COALESCE((SELECT SUM(COALESCE(o.content_length,20971520)) FROM printing_document_orphan o WHERE o.tenant_id=d.tenant_id AND o.device_id=d.id AND NOT EXISTS(SELECT 1 FROM printing_job j WHERE j.id=o.id)),0),CAST(? AS TIMESTAMP),CAST(? AS TIMESTAMP) FROM printing_device d WHERE d.tenant_id=?", stamp, stamp, tenant);
+            // The last hour of admissions is seeded from what was created in it, by the creation date-time; rows a node of the previous version wrote get theirs from their text first.
+            LocalDateTime cutoff = PrintingTimes.column(Instant.now().minusSeconds(3600));
+            PrintingTimes.sync(connection, PrintingTimes.JOB, "tenant_id=? AND created_time IS NULL", tenant);
+            PrintingTimes.sync(connection, PrintingTimes.ORPHAN, "tenant_id=?", tenant);
+            // An admission is dated by the instant it was admitted, here the creation of the job or upload it stands for.
+            execute(connection, "INSERT INTO printing_admission_event (id,tenant_id,device_id,created_at,created_time,create_date,modify_date) SELECT id,tenant_id,device_id,created_at,created_time,created_time,created_time FROM printing_job WHERE tenant_id=? AND created_time>=?", tenant, cutoff);
+            execute(connection, "INSERT INTO printing_admission_event (id,tenant_id,device_id,created_at,created_time,create_date,modify_date) SELECT o.id,o.tenant_id,o.device_id,o.created_at,o.created_time,o.created_time,o.created_time FROM printing_document_orphan o WHERE o.tenant_id=? AND o.created_time>=? AND NOT EXISTS(SELECT 1 FROM printing_admission_event a WHERE a.id=o.id)", tenant, cutoff);
             connection.commit();
          }
          catch(Exception exception)
@@ -158,16 +166,21 @@ final class PrintingAdmission
       {
          throw new PrintingException(429, "An old upload has an unknown document size; complete exact orphan cleanup before admitting new documents");
       }
+      Instant admitted = Instant.now();
+      LocalDateTime stamp = PrintingTimes.column(admitted);
       if(number(connection, "SELECT COUNT(*) FROM printing_resource_usage WHERE tenant_id=? AND device_id=?", tenant, device) == 0)
       {
-         execute(connection, "INSERT INTO printing_resource_usage VALUES (?, ?, 0)", tenant, device);
+         execute(connection, "INSERT INTO printing_resource_usage (tenant_id, device_id, retained_bytes, create_date, modify_date) VALUES (?, ?, 0, ?, ?)", tenant, device, stamp, stamp);
       }
-      String cutoff = Instant.now().minusSeconds(3600).toString();
-      execute(connection, "DELETE FROM printing_admission_event WHERE tenant_id=? AND created_at<?", tenant, cutoff);
+      // The hourly rate is counted on the admission date-time; an admission a node of the previous version recorded gets its date-time from its text first.
+      LocalDateTime cutoff = PrintingTimes.column(admitted.minusSeconds(3600));
+      PrintingTimes.sync(connection, PrintingTimes.ADMISSION, "tenant_id=? AND created_time IS NULL", tenant);
+      execute(connection, "DELETE FROM printing_admission_event WHERE tenant_id=? AND created_time<?", tenant, cutoff);
       checkScope(connection, tenant, null, bytes, limits.tenantOutstandingJobs(), limits.tenantOutstandingBytes(), limits.tenantRetainedBytes(), limits.tenantJobsPerHour(), cutoff);
       checkScope(connection, tenant, device, bytes, limits.deviceOutstandingJobs(), limits.deviceOutstandingBytes(), limits.deviceRetainedBytes(), limits.deviceJobsPerHour(), cutoff);
-      execute(connection, "UPDATE printing_resource_usage SET retained_bytes=retained_bytes+? WHERE tenant_id=? AND device_id IN ('',?)", bytes, tenant, device);
-      execute(connection, "INSERT INTO printing_admission_event VALUES (?,?,?,?)", id, tenant, device, Instant.now().toString());
+      execute(connection, "UPDATE printing_resource_usage SET retained_bytes=retained_bytes+?, modify_date=? WHERE tenant_id=? AND device_id IN ('',?)", bytes, stamp, tenant, device);
+      // An admission is written once and never changed: its two dates are the time it was admitted.
+      execute(connection, "INSERT INTO printing_admission_event (id, tenant_id, device_id, created_at, created_time, create_date, modify_date) VALUES (?,?,?,?,?,?,?)", id, tenant, device, admitted.toString(), stamp, stamp, stamp);
    }
 
 
@@ -175,7 +188,7 @@ final class PrintingAdmission
    /***************************************************************************
     ** SQL aggregates stay bounded by active capacity and the rolling hour index.
     ***************************************************************************/
-   private static void checkScope(Connection connection, String tenant, @Nullable String device, int bytes, long jobLimit, long activeByteLimit, long retainedLimit, long hourlyLimit, String cutoff) throws SQLException
+   private static void checkScope(Connection connection, String tenant, @Nullable String device, int bytes, long jobLimit, long activeByteLimit, long retainedLimit, long hourlyLimit, LocalDateTime cutoff) throws SQLException
    {
       String predicate = "tenant_id=?" + (device == null ? "" : " AND device_id=?");
       String outstanding = "SELECT content_length FROM printing_job WHERE " + predicate + " AND status IN " + ACTIVE
@@ -185,7 +198,7 @@ final class PrintingAdmission
       long activeBytes = number(connection, "SELECT COALESCE(SUM(content_length),0) FROM (" + outstanding + ") outstanding", bothScopes);
       long retained = number(connection, "SELECT retained_bytes FROM printing_resource_usage WHERE tenant_id=? AND device_id=?", tenant, device == null ? "" : device);
       Object[] rateScope = device == null ? new Object[] {tenant, cutoff} : new Object[] {tenant, device, cutoff};
-      long rate = number(connection, "SELECT COUNT(*) FROM printing_admission_event WHERE " + predicate + " AND created_at>=?", rateScope);
+      long rate = number(connection, "SELECT COUNT(*) FROM printing_admission_event WHERE " + predicate + " AND created_time>=?", rateScope);
       String scopeName = device == null ? "tenant" : "device";
       if(jobs >= jobLimit || bytes > activeByteLimit || activeBytes > activeByteLimit - bytes)
       {
@@ -222,8 +235,9 @@ final class PrintingAdmission
    {
       int expected = device == null ? 1 : 2;
       String predicate = device == null ? "device_id=''" : "device_id IN ('',?)";
-      Object[] values = device == null ? new Object[] {bytes, tenant, bytes} : new Object[] {bytes, tenant, device, bytes};
-      if(execute(connection, "UPDATE printing_resource_usage SET retained_bytes=retained_bytes-? WHERE tenant_id=? AND " + predicate + " AND retained_bytes>=?", values) != expected)
+      LocalDateTime stamp = PrintingTimes.now();
+      Object[] values = device == null ? new Object[] {bytes, stamp, tenant, bytes} : new Object[] {bytes, stamp, tenant, device, bytes};
+      if(execute(connection, "UPDATE printing_resource_usage SET retained_bytes=retained_bytes-?, modify_date=? WHERE tenant_id=? AND " + predicate + " AND retained_bytes>=?", values) != expected)
       {
          throw new SQLException("Printing retained-byte accounting requires administrator reconciliation");
       }
