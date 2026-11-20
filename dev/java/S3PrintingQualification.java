@@ -142,10 +142,13 @@ public final class S3PrintingQualification
          String unknown = submitCheck(a, deviceA, "protected-unknown", "ZPL", zpl, false);
          finish(a, deviceA, unknown, "OUTCOME_UNKNOWN");
          String active = a.submit(request(deviceA, "protected-queued", "ZPL", zpl)).getString("jobId");
-         String old    = Instant.now().minusSeconds(400L * 86400).toString();
+         Instant aged = Instant.now().minusSeconds(400L * 86400);
+         String old    = aged.toString();
+         // Both columns, as the service writes them: retention reads the date-time.
+         java.time.LocalDateTime oldTime = java.time.LocalDateTime.ofInstant(aged, java.time.ZoneOffset.UTC);
          for(String id : List.of(pdfJob, largeJob, foreignJob, failed, unknown, active))
          {
-            execute("UPDATE printing_job SET created_at=?,completed_at=? WHERE id=?", old, old, id);
+            execute("UPDATE printing_job SET created_at=?,created_time=?,completed_at=?,completed_time=? WHERE id=?", old, oldTime, old, oldTime, id);
          }
          int before = objectCount();
          check(a.runRetention() == 2, "tenant A retention removes exactly two aged successful documents");

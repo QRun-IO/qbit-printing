@@ -76,10 +76,11 @@ public class PrintingAdmissionSettings
    {
       PrintingAdmissionLimits limits = parse(requested);
       JSONObject value = json(limits);
-      try(Connection connection = source.getConnection(); var update = connection.prepareStatement("UPDATE printing_settings SET admission_policy_json=? WHERE tenant_id=?"))
+      try(Connection connection = source.getConnection(); var update = connection.prepareStatement("UPDATE printing_settings SET admission_policy_json=?, modify_date=? WHERE tenant_id=?"))
       {
          update.setString(1, value.toString());
-         update.setString(2, tenant);
+         update.setObject(2, PrintingTimes.now());
+         update.setString(3, tenant);
          if(update.executeUpdate() != 1)
          {
             throw new SQLException("The tenant admission settings row is unavailable");

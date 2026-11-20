@@ -26,7 +26,6 @@ import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
-import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -37,6 +36,7 @@ import com.kingsrook.qqq.backend.core.actions.tables.QueryAction;
 import com.kingsrook.qqq.backend.core.context.QContext;
 import com.kingsrook.qqq.backend.core.exceptions.QException;
 import com.kingsrook.qqq.backend.core.exceptions.QPermissionDeniedException;
+import com.kingsrook.qqq.backend.core.exceptions.QValueException;
 import com.kingsrook.qqq.backend.core.model.actions.tables.count.CountInput;
 import com.kingsrook.qqq.backend.core.model.actions.tables.query.QCriteriaOperator;
 import com.kingsrook.qqq.backend.core.model.actions.tables.query.QFilterOrderBy;
@@ -59,6 +59,7 @@ import com.kingsrook.qqq.backend.core.model.metadata.dashboard.QWidgetMetaData;
 import com.kingsrook.qqq.backend.core.model.metadata.layout.QAppMetaData;
 import com.kingsrook.qqq.backend.core.model.metadata.permissions.PermissionLevel;
 import com.kingsrook.qqq.backend.core.model.metadata.permissions.QPermissionRules;
+import com.kingsrook.qqq.backend.core.model.metadata.qbits.QBitMetaData;
 import com.kingsrook.qqq.backend.core.utils.JsonUtils;
 
 
@@ -125,6 +126,7 @@ public class PrintingHome extends AbstractWidgetRenderer
          throw new QPermissionDeniedException("A printing tenant is required");
       }
       Instant now = Instant.now();
+      syncTimes();
       QWidgetData data = switch(input.getWidgetMetaData().getName())
       {
          case "printingHomeHeader" -> header();
@@ -134,7 +136,7 @@ public class PrintingHome extends AbstractWidgetRenderer
          case "printingHomeFailures" -> statistic(JOB, failures(now), "Jobs created in last 24 hours · target 0 failed or uncertain");
          case "printingHomePending" -> statistic(JOB, statuses(PENDING), "Jobs · now · target queue drains after printing");
          case "printingHomeControls" -> statistic(PrintingTables.COMMAND, statuses(List.of("PENDING"))
-            .withCriteria("expires_at", QCriteriaOperator.GREATER_THAN_OR_EQUALS, now.toString()), PrintingNames.STATION + " commands · now · awaiting an agent receipt; not confirmed applied");
+            .withCriteria("expires_time", QCriteriaOperator.GREATER_THAN_OR_EQUALS, now.toString()), PrintingNames.STATION + " commands · now · awaiting an agent receipt; not confirmed applied");
          case "printingHomeWork" -> work(now);
          default -> throw new QException("Unknown printing home widget");
       };
@@ -157,7 +159,7 @@ public class PrintingHome extends AbstractWidgetRenderer
          .withBlock(text("Printing queue and storage limits").withLink(new BlockLink("/app/printingAdmissionSettings/?returnTo=%2Fapp%2Fprinting%2F")))
          .withBlock(text("Run retention cleanup").withLink(new BlockLink("/app/printingRunRetention/?returnTo=%2Fapp%2Fprinting%2F")))
          .withBlock(text("Printing setup and help").withLink(new BlockLink("https://github.com/QRun-IO/qbit-printing/blob/main/docs/OPERATIONS.md")));
-      QQueryFilter present = new QQueryFilter().withCriteria("removed_at", QCriteriaOperator.IS_BLANK);
+      QQueryFilter present = new QQueryFilter().withCriteria("removed_time", QCriteriaOperator.IS_BLANK);
       if(count(DEVICE, present) == 0)
       {
          data.withBlock(text("No " + PrintingNames.STATIONS_LOWER + " are connected. Open " + PrintingNames.STATIONS + " and use Enroll a " + PrintingNames.STATION_LOWER + "; then connect the Windows agent and expose its " + PrintingNames.PRINTERS_LOWER + ".").withLink(new BlockLink(tableUrl(DEVICE, present))));
@@ -173,31 +175,31 @@ public class PrintingHome extends AbstractWidgetRenderer
    private static TableData attention(Instant now, long freshnessSeconds) throws QException
    {
       List<Map<String, Object>> rows = new ArrayList<>();
-      for(QRecord job : query(JOB, failures(now).withOrderBy(new QFilterOrderBy("created_at", false)).withLimit(10)))
+      for(QRecord job : query(JOB, failures(now).withOrderBy(new QFilterOrderBy("created_time", false)).withLimit(10)))
       {
-         rows.add(issue(JOB, job, job.getValueString("title"), job.getValueString("status"), "Check the local queue and physical output before retrying an uncertain job.", "created_at"));
+         rows.add(issue(JOB, job, job.getValueString("title"), job.getValueString("status"), "Check the local queue and physical output before retrying an uncertain job.", "created_time"));
       }
-      for(QRecord device : query(DEVICE, offline(now, freshnessSeconds).withOrderBy(new QFilterOrderBy("last_seen_at", true)).withLimit(10)))
+      for(QRecord device : query(DEVICE, offline(now, freshnessSeconds).withOrderBy(new QFilterOrderBy("last_seen_time", true)).withLimit(10)))
       {
          boolean disconnected = "DISCONNECTED".equals(device.getValueString("connection_state"));
          rows.add(issue(DEVICE, device, device.getValueString("name"), disconnected ? "Administratively disconnected" : "No connection for " + freshnessSeconds + " seconds",
-            disconnected ? "Open the " + PrintingNames.STATION_LOWER + " and use Reconnect; review its observed control revision." : "Open the Windows agent and check its service, sign-in and outbound connection.", "last_seen_at"));
+            disconnected ? "Open the " + PrintingNames.STATION_LOWER + " and use Reconnect; review its observed control revision." : "Open the Windows agent and check its service, sign-in and outbound connection.", "last_seen_time"));
       }
       for(QRecord device : query(DEVICE, new QQueryFilter().withCriteria("enabled", QCriteriaOperator.EQUALS, 1)
          .withCriteria("dispatch_paused", QCriteriaOperator.EQUALS, 1).withOrderBy(new QFilterOrderBy("name")).withLimit(10)))
       {
-         rows.add(issue(DEVICE, device, device.getValueString("name"), "Dispatch paused", "Open the " + PrintingNames.STATION_LOWER + " queue, then use Resume printing when it is ready.", "control_last_poll_at"));
+         rows.add(issue(DEVICE, device, device.getValueString("name"), "Dispatch paused", "Open the " + PrintingNames.STATION_LOWER + " queue, then use Resume printing when it is ready.", "control_last_poll_time"));
       }
       for(QRecord command : query(PrintingTables.COMMAND, statuses(List.of("PENDING", "FAILED", "EXPIRED", "OUTCOME_UNKNOWN"))
-         .withCriteria("created_at", QCriteriaOperator.GREATER_THAN_OR_EQUALS, now.minusSeconds(86400).toString())
-         .withOrderBy(new QFilterOrderBy("created_at", false)).withLimit(10)))
+         .withCriteria("created_time", QCriteriaOperator.GREATER_THAN_OR_EQUALS, now.minusSeconds(86400).toString())
+         .withOrderBy(new QFilterOrderBy("created_time", false)).withLimit(10)))
       {
          rows.add(issue(PrintingTables.COMMAND, command, command.getValueString("action"), command.getValueString("command_status"),
-            "Review command history and the " + PrintingNames.STATION_LOWER + " connection before submitting another request.", "created_at"));
+            "Review command history and the " + PrintingNames.STATION_LOWER + " connection before submitting another request.", "created_time"));
       }
-      for(QRecord printer : query(PRINTER, printerIssues().withOrderBy(new QFilterOrderBy("last_seen_at", true)).withLimit(10)))
+      for(QRecord printer : query(PRINTER, printerIssues().withOrderBy(new QFilterOrderBy("last_seen_time", true)).withLimit(10)))
       {
-         rows.add(issue(PRINTER, printer, printer.getValueString("name"), printer.getValueString("status"), "Check paper, paused/error state and whether this queue is still exposed by the agent.", "last_seen_at"));
+         rows.add(issue(PRINTER, printer, printer.getValueString("name"), printer.getValueString("status"), "Check paper, paused/error state and whether this queue is still exposed by the agent.", "last_seen_time"));
       }
       return table(rows, "No issues in this scope. If no " + PrintingNames.STATIONS_LOWER + " are enrolled, start from " + PrintingNames.STATIONS + ".",
          new TableData.Column("composite", "Issue / record", "issue", null, "left"),
@@ -213,12 +215,12 @@ public class PrintingHome extends AbstractWidgetRenderer
    private static TableData work(Instant now) throws QException
    {
       QQueryFilter filter = new QQueryFilter().withBooleanOperator(QQueryFilter.BooleanOperator.OR)
-         .withSubFilter(statuses(PENDING)).withSubFilter(new QQueryFilter().withCriteria("created_at", QCriteriaOperator.GREATER_THAN_OR_EQUALS, now.minusSeconds(86400).toString()));
+         .withSubFilter(statuses(PENDING)).withSubFilter(new QQueryFilter().withCriteria("created_time", QCriteriaOperator.GREATER_THAN_OR_EQUALS, now.minusSeconds(86400).toString()));
       List<Map<String, Object>> rows = new ArrayList<>();
-      for(QRecord job : query(JOB, filter.withOrderBy(new QFilterOrderBy("created_at", false)).withLimit(25)))
+      for(QRecord job : query(JOB, filter.withOrderBy(new QFilterOrderBy("created_time", false)).withLimit(25)))
       {
          rows.add(Map.of("job", column().withBlock(text(job.getValueString("title")).withLink(new BlockLink(recordUrl(JOB, job)))),
-            "status", job.getValueString("status"), "format", job.getValueString("format"), "created", displayTime(job.getValueString("created_at"))));
+            "status", job.getValueString("status"), "format", job.getValueString("format"), "created", displayTime(job, "created_time")));
       }
       return table(rows, "No pending or recent print work. Open Printers to enable an exposed queue and run its test-print action.",
          new TableData.Column("composite", "Print job", "job", null, "left"),
@@ -297,7 +299,7 @@ public class PrintingHome extends AbstractWidgetRenderer
     ***************************************************************************/
    private static QQueryFilter offline(Instant now, long freshnessSeconds)
    {
-      QQueryFilter unseen = new QQueryFilter().withSubFilter(stale("last_seen_at", now, freshnessSeconds)).withSubFilter(stale("control_last_poll_at", now, freshnessSeconds));
+      QQueryFilter unseen = new QQueryFilter().withSubFilter(stale("last_seen_time", now, freshnessSeconds)).withSubFilter(stale("control_last_poll_time", now, freshnessSeconds));
       QQueryFilter disconnected = new QQueryFilter().withBooleanOperator(QQueryFilter.BooleanOperator.OR)
          .withCriteria("connection_state", QCriteriaOperator.EQUALS, "DISCONNECTED").withSubFilter(unseen);
       return new QQueryFilter().withCriteria("enabled", QCriteriaOperator.EQUALS, 1).withSubFilter(disconnected);
@@ -342,7 +344,7 @@ public class PrintingHome extends AbstractWidgetRenderer
     ***************************************************************************/
    private static QQueryFilter failures(Instant now)
    {
-      return statuses(FAILURES).withCriteria("created_at", QCriteriaOperator.GREATER_THAN_OR_EQUALS, now.minusSeconds(86400).toString());
+      return statuses(FAILURES).withCriteria("created_time", QCriteriaOperator.GREATER_THAN_OR_EQUALS, now.minusSeconds(86400).toString());
    }
 
 
@@ -353,7 +355,7 @@ public class PrintingHome extends AbstractWidgetRenderer
    private static Map<String, Object> issue(String table, QRecord record, String label, String status, String action, String timestamp) throws QException
    {
       return Map.of("issue", column().withBlock(text(label + " — " + status).withLink(new BlockLink(recordUrl(table, record)))),
-         "action", action, "observed", displayTime(record.getValueString(timestamp)));
+         "action", action, "observed", displayTime(record, timestamp));
    }
 
 
@@ -361,19 +363,41 @@ public class PrintingHome extends AbstractWidgetRenderer
    /***************************************************************************
     ** Presentation precision is seconds; query boundaries retain exact instants.
     ***************************************************************************/
-   private static String displayTime(String value)
+   private static String displayTime(QRecord record, String field)
    {
-      if(value == null)
-      {
-         return "Unknown time";
-      }
       try
       {
-         return DISPLAY_TIME.format(Instant.parse(value));
+         Instant value = record.getValueInstant(field);
+         return value == null ? "Unknown time" : DISPLAY_TIME.format(value);
       }
-      catch(DateTimeParseException exception)
+      catch(QValueException exception)
       {
          return "Unknown time";
+      }
+   }
+
+
+
+   /***************************************************************************
+    ** The windows of this page are date-time comparisons. Rows a node of the
+    ** previous version wrote carry their times as text only; bring them into the
+    ** date-time columns before the page counts and lists.
+    ***************************************************************************/
+   private static void syncTimes() throws QException
+   {
+      try
+      {
+         for(QBitMetaData metadata : QContext.getQInstance().getQBits().values())
+         {
+            if(metadata.getConfig() instanceof PrintingQBitConfig config && config.getService() != null)
+            {
+               config.getService().syncScreens();
+            }
+         }
+      }
+      catch(java.sql.SQLException exception)
+      {
+         throw new QException("Could not read printing times", exception);
       }
    }
 

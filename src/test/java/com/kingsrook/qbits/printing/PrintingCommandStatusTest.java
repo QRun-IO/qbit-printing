@@ -83,7 +83,7 @@ class PrintingCommandStatusTest
       QRecord projected = new QueryAction().execute(query).getRecords().getFirst();
       assertEquals("EXPIRED", projected.getValueString("command_status"));
       assertFalse(projected.getValues().containsKey("status"));
-      assertFalse(projected.getValues().containsKey("expires_at"));
+      assertFalse(projected.getValues().containsKey("expires_time"));
       try(Connection connection = source.getConnection(); PreparedStatement statement = connection.prepareStatement("SELECT status FROM printing_device_command WHERE id=?"))
       {
          statement.setString(1, id);
@@ -143,13 +143,13 @@ class PrintingCommandStatusTest
    void effectiveStatusKeepsTerminalReceiptsAndRejectsMalformedPendingExpiry()
    {
       Instant now = Instant.parse("2026-10-31T12:00:00Z");
-      QRecord row = new QRecord().withValue("status", "PENDING").withValue("expires_at", now.toString());
+      QRecord row = new QRecord().withValue("status", "PENDING").withValue("expires_time", now.toString());
       assertEquals("PENDING", PrintingCommandStatus.effective(row, now));
-      row.setValue("expires_at", now.minusSeconds(1).toString());
+      row.setValue("expires_time", now.minusSeconds(1).toString());
       assertEquals("EXPIRED", PrintingCommandStatus.effective(row, now));
-      row.setValue("expires_at", "not-a-timestamp");
+      row.setValue("expires_time", "not-a-timestamp");
       assertEquals("UNKNOWN", PrintingCommandStatus.effective(row, now));
-      row.setValue("expires_at", null);
+      row.setValue("expires_time", null);
       assertEquals("UNKNOWN", PrintingCommandStatus.effective(row, now));
       for(String status : List.of("SUCCEEDED", "FAILED", "EXPIRED", "OUTCOME_UNKNOWN"))
       {

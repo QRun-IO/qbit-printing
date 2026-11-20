@@ -14,7 +14,9 @@ printing schema must add one column before deploying this version** (below).
   replaces the text field in the Print jobs default columns and Summary section.
 - `created_at` is unchanged: the queue order, history cursors, admission seeding, the Printing
   home and the `createdAt` value of the job API still read it. Its QQQ field stays in Details,
-  relabelled **Created at (ISO text)**.
+  relabelled **Created at (ISO text)**. (After RC.5, below: the queue, the history, admission
+  and the home compare `created_time`; the text is still written and still what the job API
+  returns, and is no longer a QQQ field.)
 - `initialize()` adds the column (`ADD COLUMN IF NOT EXISTS`), backfills every existing row
   from `created_at` on each start (so a row written by an older node during a rolling restart
   is repaired) and creates `printing_job_created_time_idx (tenant_id, created_time, id)`.
@@ -285,6 +287,200 @@ every table write and every administrator action; a person with neither permissi
 refused every read and write on every printing table; neither Remove process is registered
 and each control wire value belongs to one action; each new sentence, the host's name in
 it, and the unchanged status, code and field names of a refused HTTP request.
+
+### After 1.2.0-RC.5: the two standard dates on every table; every time is a date-time column
+
+No wire or contract change (extension 2.4.0, wire v1, subprotocol unchanged); connectors need
+no update, and every payload carries its times as the same text, to the character.
+**Schema change: a host that owns the printing schema runs
+[`docs/TABLE-STANDARD-postgresql.sql`](docs/TABLE-STANDARD-postgresql.sql) before deploying
+this version. The names of the QQQ time fields change (below).**
+
+- **`createDate` and `modifyDate` on all eleven tables** (columns `create_date`,
+  `modify_date`): `printing_enrollment`, `printing_device`, `printing_printer`,
+  `printing_job`, `printing_event`, `printing_device_command`, `printing_document_orphan`,
+  `printing_admission_event`, `printing_settings`, `printing_resource_usage` and
+  `printing_deletion`. On the five tables that are QQQ tables they are the standard fields:
+  `DATE_TIME`, not editable, with the create-date and modify-date behaviours. The tables are
+  read-only in QQQ, so the service sets both in its own statements: every `INSERT` sets
+  both, every `UPDATE` moves `modify_date`. A row that is written once and never changed (a
+  job event, an admission, a deletion) has equal dates; nothing that is verified later (the
+  event JSON a retained acceptance is checked against) holds either.
+- **Every time kept as text has a date-time column beside it.** Sixteen columns on nine
+  tables held a time as ISO-8601 text. Each now has a `TIMESTAMP` beside it, named with
+  `_time` in place of `_at`, the rule `printing_job.created_time` and
+  `printing_deletion.deleted_time` already followed:
+
+  | Table | Text (kept, still written) | Date-time (new) |
+  | --- | --- | --- |
+  | `printing_enrollment` | `expires_at` | `expires_time` |
+  | `printing_device` | `last_seen_at`, `control_last_poll_at`, `revoked_at`, `removed_at` | `last_seen_time`, `control_last_poll_time`, `revoked_time`, `removed_time` |
+  | `printing_printer` | `last_seen_at`, `removed_at` | `last_seen_time`, `removed_time` |
+  | `printing_job` | `created_at`, `completed_at` | `created_time` (since RC.1), `completed_time` |
+  | `printing_event` | `created_at` | `created_time` |
+  | `printing_device_command` | `created_at`, `expires_at` | `created_time`, `expires_time` |
+  | `printing_document_orphan` | `created_at` | `created_time` |
+  | `printing_admission_event` | `created_at` | `created_time` |
+  | `printing_settings` | `last_run_at`, `lease_expires_at` | `last_run_time`, `lease_expires_time` |
+
+  A date-time column is a `TIMESTAMP` without time zone that holds UTC at microseconds; the
+  digits a text has beyond the sixth are dropped, not rounded. The service binds and reads
+  it as a UTC wall time, so neither the JVM's nor the session's time zone plays a part.
+  (`printing_job.created_time` as 1.2.0-RC.1 to RC.5 wrote it is the exception: the driver
+  rounded it, so it can be one microsecond later than its text. It is left as it is.)
+- **This is the first of two steps.** Now: the date-time columns are added, written and
+  compared. The text columns stay and are **still written, with exactly the text they always
+  held**, on every write, because the previous version may be running against the same
+  database during a rolling deployment and reads and compares that text. Later, two releases
+  on, when no version that reads the text can still be running: the text columns stop being
+  written and are dropped with their indexes. That second step is not in this version.
+- **Every comparison and sort by time is done on the date-time column**: expiry of an
+  enrollment code and whether a prepared enrollment is the same request; the order in which
+  a station's queue is claimed and listed; job history and its cursor; expiry, delivery
+  order, history and week-old cleanup of station commands; the hourly admission limit; the
+  cleanup lease; retention by completion time and its backlog count; cleanup of abandoned
+  uploads; the order in which archived printers and stations are purged; whether a station
+  is connected (delete refusal, the Status column, the Printing home); every 24-hour window
+  of the Printing home.
+  - Whether a station is revoked or a record is archived (`revoked_at IS NULL`,
+    `removed_at IS NULL`) is not a comparison of times and is still read from the text
+    column in the service's own SQL: every running version keeps the text, so a credential
+    the previous version revoked is refused by this one at once. Cleanup purges an archived
+    record only when both columns say it is archived.
+- **Rows the previous version writes.** A node of the previous version writes the text and
+  knows nothing of the date-time column, so the text is the record of a row's last write.
+  Before the service compares, it brings the date-time columns of the rows it is about to
+  read up to their text, on the same connection (`PrintingTimes.sync`): filled where the
+  text was written alone, corrected where the text was rewritten since (a heartbeat, a
+  renewed lease, a later completion), emptied where the text was emptied (a printer shared
+  again). The station and command screens derive their status from the same reading
+  without writing. The schema step for PostgreSQL adds triggers that do the same in the
+  database, which also covers a screen that filters or sorts by a date-time field while
+  the previous version is still writing.
+  - The cleanup lease is taken only while its text is still the text the date-time was
+    brought up to (`lease_expires_at IS NOT DISTINCT FROM` the text read before). A node of
+    the previous version takes the lease with one statement that writes the text alone;
+    wherever that statement lands, this version does not take a lease that is held.
+  - Preparing the Printing home brings up every station of the tenant and every printer
+    that either column says is archived, so a printer the previous version shared again
+    does not stay hidden from the selectors and lists that filter on `removed_time`, and a
+    station it revoked or archived does not stay listed. Without the triggers, such a row
+    follows when the home is next prepared, the station next reports its inventory through
+    this version, or cleanup next runs.
+  - A row the previous version inserted has no dates where the schema gives them no
+    default. It gets both when the service first reads it: its creation time where it has
+    one, otherwise the present, and never a `create_date` later than a `modify_date` this
+    version has given it in the meantime. The schema steps follow the same rule.
+- **A text that is not a time** (nothing the service ever wrote: it writes
+  `Instant.toString()`) does not stop the schema step and is never guessed at. Its
+  date-time column is empty, a warning counts such values by table, and the PostgreSQL step
+  ends with a query that lists the counts. Such a row is outside every window, and an
+  enrollment code whose expiry is not a time is refused.
+- **The same answers as before**, with three differences that follow from comparing
+  instants instead of characters:
+  - A time on a whole second is written without a fraction (`...07Z`) and, as text, sorted
+    after every fraction of that second (`...07.500Z`); likewise a whole millisecond after
+    its microseconds. The queue, the history and the command order now put such a row where
+    its instant is. A text written with a zone offset (the service never wrote one) is
+    compared as the instant it names.
+  - Instants are compared at the precision of the column. Two times within the same
+    microsecond are equal; rows with equal times are ordered by their identifier, as rows
+    with equal text always were.
+  - A prepared enrollment is replayed when its expiry names the same instant, however it is
+    spelled; it was compared as text.
+- **QQQ fields.** The fields that were text are date-time fields now and have the name of
+  their column, so a host that derives column names from field names never reads a text
+  column as a date-time. Labels are unchanged ("Last seen at", "Removed at", "Expires at",
+  ...). Print stations: `last_seen_time`, `removed_time`, `control_last_poll_time`,
+  `revoked_time` replace `last_seen_at`, `removed_at`, `control_last_poll_at`, `revoked_at`.
+  Printers: `last_seen_time`, `removed_time` replace `last_seen_at`, `removed_at`. Station
+  control history: `created_time`, `expires_time` replace `created_at`, `expires_at`. Print
+  jobs: `created_time` stays, the text field `created_at` ("Created at (ISO text)") is no
+  longer a field, and `completed_time` ("Completed") is new; it is read by whoever reads
+  print jobs (`printing_operator` or `printing_admin`). No permission changes.
+- **`initialize()`** adds the columns (`ADD COLUMN IF NOT EXISTS`, nullable, no default),
+  creates the indexes below and fills the existing rows in batches of 500, each its own
+  transaction: the date-time from the text, both dates from the row's creation time where
+  it has one (`created_time`; `deleted_time` for a deletion) and from the time of the step
+  where it has none. A later start reads the tables and writes nothing. (The earlier
+  statement that fills `printing_job.created_time` from `created_at` is unchanged: it lets
+  the database round a ninth digit and would fail on a `created_at` that is not a time.)
+- **Indexes** on the date-time columns, each beside the index on the text column, which
+  stays for the previous version: `printing_job_dispatch_time_idx (tenant_id, device_id,
+  status, created_time, id)`, `printing_job_retention_completed_time_idx (tenant_id,
+  content_available, status, completed_time, id)`, `printing_orphan_tenant_time_idx
+  (tenant_id, created_time, id)`, `printing_device_tenant_time_idx (tenant_id,
+  last_seen_time)`, `printing_command_owner_time_idx (tenant_id, device_id, created_time,
+  id)`, `printing_command_pending_time_idx (tenant_id, device_id, status, expires_time)`,
+  `printing_admission_tenant_created_idx (tenant_id, created_time)`,
+  `printing_admission_device_created_idx (tenant_id, device_id, created_time)`. Job history
+  uses `printing_job_created_time_idx`, which exists since RC.1.
+- **The local host** (`PrintingLocalHost`) names a column after its field unless the field
+  names its column, so `createDate` reads `create_date`.
+
+Upgrade notes for a host:
+
+- **Run the schema step first, then deploy.** A host that owns the schema runs
+  [`docs/TABLE-STANDARD-postgresql.sql`](docs/TABLE-STANDARD-postgresql.sql) (PostgreSQL)
+  before any node runs this version, after the earlier schema steps of 1.2.0 above
+  (`created_time`, the job name columns, `printing_deletion`). It is written to run while
+  the previous version serves print stations: it adds nullable columns (catalog only, no
+  row read), a trigger for each table that keeps the new columns true for what the previous
+  version writes, fills the existing rows 5000 at a time, each batch its own transaction,
+  and builds the indexes `CONCURRENTLY`. No table is rewritten or held in one statement,
+  and every statement can be run again, also after the version is deployed: an index that
+  is valid is left alone, and only one a stopped build left invalid is dropped and built
+  again. Run it outside a transaction block; in a migration tool, the `CALL` and `CREATE
+  INDEX CONCURRENTLY` statements run outside a transaction. The previous version keeps
+  working on the resulting schema for as long as it runs, including after a rollback of
+  the application.
+- **Declare the new columns `TIMESTAMP WITHOUT TIME ZONE`**, as `created_time` and
+  `deleted_time` already are. The library binds and reads UTC wall times.
+- **Keep the new columns last** in `printing_admission_event` and
+  `printing_resource_usage` (as `ADD COLUMN` leaves them): the previous version inserts into
+  both without naming its columns.
+- **Without the step this version fails loudly** and stores nothing: every write is rolled
+  back with the database's missing-column error (for example for `last_seen_time`), and QQQ
+  cannot read the printing tables.
+- **Saved views, filters, reports and tests that name a renamed field** (list above) name
+  the new one. A filter that matched a time as text ("contains", "starts with") is made
+  again as a date filter; "is empty" and "is not empty" need only the new name. The Printing
+  home and the built-in selectors already use the new names.
+- **A host that replaces every column name by its field name** (as the local host did)
+  keeps the names of fields that name their own column, or `createDate` and `modifyDate`
+  will not be found.
+- **Next step, not now.** Two releases on, the text columns, their indexes, the triggers of
+  the schema step and its three helper routines are dropped. The time texts of the payloads
+  are produced from the date-time columns from then on (six fraction digits at most, where
+  a text can have nine today); that step decides and announces it. Until then nothing drops
+  a text column and no payload changes.
+
+Tests added: every table the producer declares has `createDate` and `modifyDate` as
+required, and no field is named after a text column (a table or field added later fails);
+the installed schema has both dates, a date-time beside every `_at` column, the old and the
+new indexes, on every printing table in the database; every row a scenario writes through
+every write path has both dates and date-times equal to its text; each update path moves
+`modify_date` and leaves `create_date`; the schema step on a database of the previous
+shape, twice, with texts of nine digits, whole seconds and texts that are not a time; a
+schema without the columns is refused. For each comparison: rows written with text alone,
+equal instants, times within one microsecond, whole seconds beside fractions, zone offsets
+and a JVM in another time zone (enrollment expiry and replay, queue order, history and its
+cursor, command expiry, order and cleanup, the hourly limit, the cleanup lease, a station's
+last contact, retention, purge of archived printers). `PrintingWirePayloadTest` records the
+payloads of the job, history, queue, claim, station, printer, command, poll and retention
+answers for rows whose times are text, as canonical JSON; the same file passes unchanged on
+1.2.0-RC.5. These run on the in-memory database of the test suite; the build has no
+PostgreSQL driver or container support, so the PostgreSQL step is not exercised by the
+build. It was run by hand on PostgreSQL 17, on a schema and a history written by
+1.2.0-RC.5 (300,000 jobs and 900,000 job events, some texts deliberately not a time): about
+a minute and a half, no table rewritten, the previous version writing throughout without
+an error; then the previous version and this one took turns on the migrated schema, and
+every row had both dates, none modified before it was created, and every date-time held
+the instant of its text, with one exception: a `printing_job.created_time` that
+1.2.0-RC.5 wrote can be one microsecond later than its text, because that version let
+the driver round a seventh digit where this one drops it. Such a value is left as it is.
+Run again after that, the file dropped no index. `initialize()` of this version was run
+the same way on an empty PostgreSQL database and on one 1.2.0-RC.5 had created.
 
 ## 1.1.2
 

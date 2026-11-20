@@ -101,7 +101,7 @@ class PrintingJobCreatedTimeTest
 
 
    /***************************************************************************
-    ** The job table exposes a DATE_TIME field in the default columns; the text stays available.
+    ** The job table exposes a DATE_TIME field in the default columns; the text column is not a field.
     ***************************************************************************/
    @Test
    void metadataExposesCreatedAsADateTimeField() throws Exception
@@ -110,7 +110,7 @@ class PrintingJobCreatedTimeTest
       QFieldMetaData created = instance.getTable(PrintingTables.JOB).getField("created_time");
       assertEquals(QFieldType.DATE_TIME, created.getType());
       assertEquals("Created", created.getLabel());
-      assertEquals(QFieldType.STRING, instance.getTable(PrintingTables.JOB).getField("created_at").getType());
+      assertFalse(instance.getTable(PrintingTables.JOB).getFields().containsKey("created_at"));
       var columns = (PrintingQBitProducer.DefaultColumns) instance.getTable(PrintingTables.JOB).getSupplementalMetaData("nextUi");
       assertTrue(columns.getDefaultColumns().contains("created_time"));
       assertFalse(columns.getDefaultColumns().contains("created_at"));
@@ -310,6 +310,7 @@ class PrintingJobCreatedTimeTest
    private static void dropCreatedTime(DriverDataSource source) throws SQLException
    {
       execute(source, "DROP INDEX printing_job_created_time_idx");
+      execute(source, "DROP INDEX printing_job_dispatch_time_idx");
       execute(source, "ALTER TABLE printing_job DROP COLUMN created_time");
    }
 

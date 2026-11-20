@@ -521,8 +521,8 @@ class PrintingProcessesTest
       assertThrows(QException.class, () -> new PrintingProcesses.SelectedLoad().runOnePage(new RunBackendStepInput().withProcessName("printingRemoveSelectedPrinters")
          .withRecords(List.of(new QRecord().withValue("id", fixture.printerId()))), new RunBackendStepOutput()));
       assertEquals(1, fixture.service().printers(fixture.device()).length());
-      assertEquals("Removed at", fixture.instance().getTable(PrintingTables.PRINTER).getField("removed_at").getLabel());
-      assertEquals("Removed at", fixture.instance().getTable(PrintingTables.DEVICE).getField("removed_at").getLabel());
+      assertEquals("Removed at", fixture.instance().getTable(PrintingTables.PRINTER).getField("removed_time").getLabel());
+      assertEquals("Removed at", fixture.instance().getTable(PrintingTables.DEVICE).getField("removed_time").getLabel());
       String queued = PrintingProcesses.submitTest(PrintingProcesses.resolvePrinter(fixture.printerId(), fixture.device()), true);
       assertEquals(1, fixture.service().printers(fixture.device()).length());
       fixture.service().removePrinter(fixture.device(), "laser");
@@ -534,10 +534,10 @@ class PrintingProcessesTest
       assertThrows(PrintingException.class, () -> fixture.service().submit(new JSONObject().put("deviceId", fixture.device()).put("printerId", "laser").put("title", "after removal")
          .put("format", "PDF").put("contentBase64", java.util.Base64.getEncoder().encodeToString(PrintingTestDocuments.pdf())).put("idempotencyKey", "after-removal")));
       QueryInput visible = new QueryInput().withTableName(PrintingTables.PRINTER)
-         .withFilter(new com.kingsrook.qqq.backend.core.model.actions.tables.query.QQueryFilter().withCriteria("removed_at", com.kingsrook.qqq.backend.core.model.actions.tables.query.QCriteriaOperator.IS_BLANK));
+         .withFilter(new com.kingsrook.qqq.backend.core.model.actions.tables.query.QQueryFilter().withCriteria("removed_time", com.kingsrook.qqq.backend.core.model.actions.tables.query.QCriteriaOperator.IS_BLANK));
       assertEquals(List.of(fixture.otherPrinterId()), new QueryAction().execute(visible).getRecords().stream().map(row -> row.getValueString("id")).toList());
       QRecord archived = PrintingProcesses.resolvePrinter(fixture.printerId(), fixture.device());
-      assertFalse(archived.getValueString("removed_at").isBlank());
+      assertFalse(archived.getValueString("removed_time").isBlank());
       assertEquals(0, archived.getValueInteger("enabled"));
       assertEquals(0, archived.getValueInteger("available"));
       QFieldMetaData selector = ((QFrontendStepMetaData) fixture.instance().getProcess("printingTestPdf").getStep("details")).getFormField("printerId");
@@ -551,7 +551,7 @@ class PrintingProcessesTest
       assertFalse(shared.getBoolean("enabled"));
       assertEquals("[{\"printerId\":\"laser\",\"enabled\":false}]", fixture.service().printerApprovals(fixture.device()).toString());
       assertEquals(fixture.printerId(), PrintingProcesses.resolvePrinter(fixture.printerId(), fixture.device()).getValueString("id"));
-      assertEquals(null, PrintingProcesses.resolvePrinter(fixture.printerId(), fixture.device()).getValueString("removed_at"));
+      assertEquals(null, PrintingProcesses.resolvePrinter(fixture.printerId(), fixture.device()).getValueString("removed_time"));
       assertTrue(fixture.service().claim(fixture.device()).isNull("job"));
       fixture.service().enablePrinter(fixture.device(), "laser", true);
       assertEquals(queued, fixture.service().claim(fixture.device()).getJSONObject("job").getString("jobId"));

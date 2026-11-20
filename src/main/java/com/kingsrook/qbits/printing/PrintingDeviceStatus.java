@@ -22,7 +22,6 @@ package com.kingsrook.qbits.printing;
 
 
 import java.time.Instant;
-import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -31,6 +30,7 @@ import java.util.Set;
 import com.kingsrook.qqq.backend.core.actions.customizers.TableCustomizerInterface;
 import com.kingsrook.qqq.backend.core.actions.tables.QueryAction;
 import com.kingsrook.qqq.backend.core.exceptions.QException;
+import com.kingsrook.qqq.backend.core.exceptions.QValueException;
 import com.kingsrook.qqq.backend.core.model.actions.tables.QueryOrGetInputInterface;
 import com.kingsrook.qqq.backend.core.model.actions.tables.query.QCriteriaOperator;
 import com.kingsrook.qqq.backend.core.model.actions.tables.query.QQueryFilter;
@@ -44,7 +44,7 @@ import org.jspecify.annotations.Nullable;
  *******************************************************************************/
 public class PrintingDeviceStatus implements TableCustomizerInterface
 {
-   private static final Set<String> DEPENDENCIES = Set.of("id", "enabled", "connection_state", "last_seen_at", "control_last_poll_at", "dispatch_paused", "control_version", "control_revision", "control_applied_revision");
+   private static final Set<String> DEPENDENCIES = Set.of("id", "enabled", "connection_state", "last_seen_time", "control_last_poll_time", "dispatch_paused", "control_version", "control_revision", "control_applied_revision");
 
 
 
@@ -64,10 +64,12 @@ public class PrintingDeviceStatus implements TableCustomizerInterface
          throw new QException("Select id together with derived device status fields");
       }
       Map<String, QRecord> dependencies = dependencies(records);
+      // A station that reports through a node of the previous version has its last contact as text only; presence is derived from what the date-time columns hold once brought up to it.
+      Map<String, Map<String, Instant>> current = PrintingCommandStatus.current(PrintingTimes.DEVICE, records);
       Instant now = Instant.now();
       for(QRecord record : records)
       {
-         QRecord values = dependencies.getOrDefault(record.getValueString("id"), record);
+         QRecord values = PrintingCommandStatus.with(dependencies.getOrDefault(record.getValueString("id"), record), current.get(record.getValueString("id")));
          if(selected == null || selected.contains("device_status"))
          {
             record.setValue("device_status", presence(values, now));
@@ -127,8 +129,8 @@ public class PrintingDeviceStatus implements TableCustomizerInterface
       {
          return "DISCONNECTED";
       }
-      Instant heartbeat = timestamp(record.getValueString("last_seen_at"));
-      Instant control = timestamp(record.getValueString("control_last_poll_at"));
+      Instant heartbeat = timestamp(record, "last_seen_time");
+      Instant control = timestamp(record, "control_last_poll_time");
       Instant seen = heartbeat == null || (control != null && control.isAfter(heartbeat)) ? control : heartbeat;
       if(seen == null || seen.isAfter(now.plusSeconds(30)))
       {
@@ -162,17 +164,13 @@ public class PrintingDeviceStatus implements TableCustomizerInterface
    /***************************************************************************
     ** Bad observations must remain unknown rather than imply a healthy device.
     ***************************************************************************/
-   private static @Nullable Instant timestamp(@Nullable String value)
+   private static @Nullable Instant timestamp(QRecord record, String field)
    {
-      if(value == null || value.isBlank())
-      {
-         return null;
-      }
       try
       {
-         return Instant.parse(value);
+         return record.getValueInstant(field);
       }
-      catch(DateTimeParseException exception)
+      catch(QValueException exception)
       {
          return null;
       }

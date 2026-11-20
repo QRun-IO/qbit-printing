@@ -169,7 +169,8 @@ class PrintingDeviceControlsTest
       JSONObject command = f.act("REFRESH_INVENTORY");
       try(Connection c = f.source.getConnection())
       {
-         PrintingService.update(c, "UPDATE printing_device_command SET expires_at=? WHERE id=?", Instant.now().minusSeconds(60).toString(), command.getString("commandId"));
+         Instant expired = Instant.now().minusSeconds(60);
+         PrintingService.update(c, "UPDATE printing_device_command SET expires_at=?,expires_time=? WHERE id=?", expired.toString(), PrintingTimes.column(expired), command.getString("commandId"));
       }
       assertTrue(f.service.deviceControlPoll(f.device, poll()).getJSONArray("commands").isEmpty());
       assertEquals("EXPIRED", f.service.getDeviceCommand(f.device, command.getString("commandId")).getString("status"));
@@ -182,7 +183,8 @@ class PrintingDeviceControlsTest
       saved.put("issuedAt", Instant.now().minusSeconds(8 * 86400).toString());
       try(Connection c = f.source.getConnection())
       {
-         PrintingService.update(c, "UPDATE printing_device_command SET created_at=?,expires_at=?,request_json=? WHERE request_id=?", saved.getString("issuedAt"), Instant.parse(saved.getString("issuedAt")).plusSeconds(900).toString(), saved.toString(), saved.getString("requestId"));
+         Instant issued = Instant.parse(saved.getString("issuedAt"));
+         PrintingService.update(c, "UPDATE printing_device_command SET created_at=?,created_time=?,expires_at=?,expires_time=?,request_json=? WHERE request_id=?", saved.getString("issuedAt"), PrintingTimes.column(issued), issued.plusSeconds(900).toString(), PrintingTimes.column(issued.plusSeconds(900)), saved.toString(), saved.getString("requestId"));
       }
       assertEquals("SUCCEEDED", f.service.deviceAction(f.device, saved, "admin").getString("status"));
       f.act("RESUME_DISPATCH");

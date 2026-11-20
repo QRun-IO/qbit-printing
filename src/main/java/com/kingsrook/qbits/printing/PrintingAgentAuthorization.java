@@ -95,7 +95,7 @@ public final class PrintingAgentAuthorization
       while(cursor != null);
       // Removed printers are hidden from the page but still belong to the device's row set: a re-shared queue reactivates one.
       for(var removed : PrintingControlAuthorization.query(new QueryInput().withTableName(PrintingTables.PRINTER)
-         .withFilter(new QQueryFilter(new QFilterCriteria("device_id", QCriteriaOperator.EQUALS, device)).withCriteria(new QFilterCriteria("removed_at", QCriteriaOperator.IS_NOT_BLANK)).withLimit(10001))).getRecords())
+         .withFilter(new QQueryFilter(new QFilterCriteria("device_id", QCriteriaOperator.EQUALS, device)).withCriteria(new QFilterCriteria("removed_time", QCriteriaOperator.IS_NOT_BLANK)).withLimit(10001))).getRecords())
       {
          authorized.add(removed.getValueString("id"));
          if(authorized.size() > 10000)
@@ -126,7 +126,7 @@ public final class PrintingAgentAuthorization
             .withCriteria(new QFilterCriteria(PrintingTables.PRINTER + ".enabled", QCriteriaOperator.EQUALS, 1))
             .withCriteria(new QFilterCriteria(PrintingTables.PRINTER + ".available", QCriteriaOperator.EQUALS, 1))
             .withSubFilter(formats)
-            .withOrderBy(new QFilterOrderBy("created_at", true)).withOrderBy(new QFilterOrderBy("id", true)).withLimit(20))).getRecords();
+            .withOrderBy(new QFilterOrderBy("created_time", true)).withOrderBy(new QFilterOrderBy("id", true)).withLimit(20))).getRecords();
       for(QRecord row : rows)
       {
          String id = row.getValueString("id");

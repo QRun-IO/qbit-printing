@@ -72,7 +72,8 @@ class PrintingAdmissionTest
       assertEquals(copy, fixture.service.retry(fixture.first, original, retryRequest).getString("jobId"));
       assertEquals(2, fixture.documents.puts.get());
       assertEquals(2, count(fixture.source, "printing_job"));
-      execute(fixture.source, "UPDATE printing_job SET completed_at=? WHERE id=?", Instant.now().minusSeconds(400L * 86400).toString(), original);
+      Instant completed = Instant.now().minusSeconds(400L * 86400);
+      execute(fixture.source, "UPDATE printing_job SET completed_at=?, completed_time=? WHERE id=?", completed.toString(), PrintingTimes.column(completed), original);
       assertEquals(1, fixture.service.runRetention());
       assertEquals(copy, fixture.service.retry(fixture.first, original, retryRequest).getString("jobId"));
       assertEquals(410, assertThrows(PrintingException.class, () -> fixture.service.retry(fixture.first, original, retry("expired-source"))).getStatus());

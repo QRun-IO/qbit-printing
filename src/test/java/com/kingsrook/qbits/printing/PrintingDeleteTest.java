@@ -256,7 +256,7 @@ class PrintingDeleteTest
       assertEquals(1, count(fixture, "SELECT COUNT(*) FROM printing_device WHERE id='" + fixture.foreignDevice() + "'"));
       assertEquals(1, count(fixture, "SELECT COUNT(*) FROM printing_printer WHERE id='" + fixture.foreignPrinterId() + "'"));
       assertEquals("CLAIMED", service.getJob(printing).getString("status"));
-      assertNull(get(PrintingTables.DEVICE, fixture.device()).getValueString("revoked_at"));
+      assertNull(get(PrintingTables.DEVICE, fixture.device()).getValueString("revoked_time"));
       ProcessSummaryLine notDeleted = (ProcessSummaryLine) load.getProcessSummary(new RunBackendStepOutput(), true).stream().filter(line -> ((ProcessSummaryLine) line).getStatus() == Status.ERROR).findFirst().orElseThrow();
       assertEquals(2, notDeleted.getCount());
 
@@ -359,7 +359,7 @@ class PrintingDeleteTest
       new PrintingDeleteProcesses.Load().runOnePage(input, new RunBackendStepOutput());
       assertNull(get(PrintingTables.PRINTER, fixture.printerId()));
       assertNotNull(get(PrintingTables.DEVICE, fixture.device()));
-      assertNull(get(PrintingTables.DEVICE, fixture.device()).getValueString("revoked_at"));
+      assertNull(get(PrintingTables.DEVICE, fixture.device()).getValueString("revoked_time"));
       assertEquals(1, count(fixture, "SELECT COUNT(*) FROM printing_printer WHERE id='" + fixture.foreignPrinterId() + "'"));
       assertEquals("FAILED", service.getJob(queued).getString("status"));
       assertEquals("Canceled before dispatch: its printer was deleted", get(PrintingTables.JOB, queued).getValueString("message"));
@@ -382,7 +382,7 @@ class PrintingDeleteTest
       assertNotEquals(fixture.printerId(), again);
       assertEquals(0, rediscovered.getFirst().getValueInteger("enabled"));
       assertEquals(1, rediscovered.getFirst().getValueInteger("available"));
-      assertNull(rediscovered.getFirst().getValueString("removed_at"));
+      assertNull(rediscovered.getFirst().getValueString("removed_time"));
       assertEquals(1, count(fixture, "SELECT COUNT(*) FROM printing_printer WHERE device_id='" + fixture.device() + "'"));
       service.initialize();
       assertEquals(fixture.printerId(), get(PrintingTables.JOB, finished).getValueString("printer_row_id"));
@@ -673,7 +673,7 @@ class PrintingDeleteTest
       assertEquals("OUTCOME_UNKNOWN", service.getJob(job).getString("status"));
       assertEquals("Its printer was deleted before a result was reported; check the printer for output before printing again", get(PrintingTables.JOB, job).getValueString("message"));
       assertNull(get(PrintingTables.PRINTER, fixture.printerId()));
-      assertNull(get(PrintingTables.DEVICE, fixture.device()).getValueString("revoked_at"));
+      assertNull(get(PrintingTables.DEVICE, fixture.device()).getValueString("revoked_time"));
    }
 
 
