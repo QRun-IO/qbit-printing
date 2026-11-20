@@ -2659,10 +2659,13 @@ public class PrintingService
       try(Connection connection = dataSource.getConnection())
       {
          // A lease a node of the previous version holds is known by its text only: the date-time column is brought up to it before the lease is contended.
+         // That node can take the lease at any moment, with one statement that writes the text alone. So the text is read first, and the lease is taken only
+         // while the text is still that text: then the date-time the statement decides on is the date-time of that very text, wherever the other statement lands.
+         String held = query(connection, "SELECT lease_expires_at FROM printing_settings WHERE tenant_id=?", tenantId).getFirst().optString("lease_expires_at", null);
          PrintingTimes.sync(connection, PrintingTimes.SETTINGS, "tenant_id=?", tenantId);
          Instant acquired = Instant.now();
          Instant leased = acquired.plusSeconds(3600);
-         if(update(connection, "UPDATE printing_settings SET lease_token=?, lease_expires_at=?, lease_expires_time=?, modify_date=? WHERE tenant_id=? AND (lease_expires_time IS NULL OR lease_expires_time<?)", token, leased.toString(), PrintingTimes.column(leased), PrintingTimes.column(acquired), tenantId, PrintingTimes.column(acquired)) == 0)
+         if(update(connection, "UPDATE printing_settings SET lease_token=?, lease_expires_at=?, lease_expires_time=?, modify_date=? WHERE tenant_id=? AND (lease_expires_time IS NULL OR lease_expires_time<?) AND lease_expires_at IS NOT DISTINCT FROM ?", token, leased.toString(), PrintingTimes.column(leased), PrintingTimes.column(acquired), tenantId, PrintingTimes.column(acquired), held) == 0)
          {
             return 0;
          }
@@ -2931,16 +2934,20 @@ public class PrintingService
    /***************************************************************************
     ** The Printing home counts and lists by date-time windows through QQQ:
     ** stations by last contact, commands by creation and expiry, jobs by
-    ** creation. Bring those columns up to their text first: every station of the
-    ** tenant (a station's last contact is rewritten on every heartbeat), and
-    ** every printer, command and job that has no date-time yet.
+    ** creation, and the selectors and lists of printers and stations by removal.
+    ** Bring those columns up to their text first: every station of the tenant
+    ** (its last contact is rewritten on every heartbeat, and its revocation and
+    ** removal are among its columns), every printer that is archived by either
+    ** column (one the previous version archived, and one it has shared again
+    ** since, which must not stay hidden), and every printer, command and job
+    ** that has no date-time yet.
     ***************************************************************************/
    void syncScreens() throws SQLException
    {
       try(Connection connection = dataSource.getConnection())
       {
          PrintingTimes.sync(connection, PrintingTimes.DEVICE, "tenant_id=?", tenantId);
-         PrintingTimes.sync(connection, PrintingTimes.PRINTER, "tenant_id=? AND last_seen_time IS NULL", tenantId);
+         PrintingTimes.sync(connection, PrintingTimes.PRINTER, "tenant_id=? AND (last_seen_time IS NULL OR removed_at IS NOT NULL OR removed_time IS NOT NULL)", tenantId);
          PrintingTimes.sync(connection, PrintingTimes.COMMAND, "tenant_id=? AND (created_time IS NULL OR expires_time IS NULL)", tenantId);
          PrintingTimes.sync(connection, PrintingTimes.JOB, "tenant_id=? AND created_time IS NULL", tenantId);
       }

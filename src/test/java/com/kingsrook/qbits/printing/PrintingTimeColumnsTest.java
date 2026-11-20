@@ -21,7 +21,12 @@
 package com.kingsrook.qbits.printing;
 
 
+import javax.sql.DataSource;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
 import java.security.SecureRandom;
+import java.sql.Connection;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.temporal.ChronoUnit;
@@ -30,7 +35,15 @@ import java.util.Base64;
 import java.util.List;
 import java.util.TimeZone;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 import com.kingsrook.qbits.printing.PrintingTableStandardTest.Fixture;
+import com.kingsrook.qqq.backend.core.actions.tables.QueryAction;
+import com.kingsrook.qqq.backend.core.context.QContext;
+import com.kingsrook.qqq.backend.core.model.actions.tables.query.QCriteriaOperator;
+import com.kingsrook.qqq.backend.core.model.actions.tables.query.QQueryFilter;
+import com.kingsrook.qqq.backend.core.model.actions.tables.query.QueryInput;
+import com.kingsrook.qqq.backend.core.model.session.QSession;
+import com.kingsrook.qqq.backend.core.model.session.QUser;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import org.junit.jupiter.api.Test;
@@ -54,6 +67,11 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  *******************************************************************************/
 class PrintingTimeColumnsTest
 {
+   /** The statement with which the previous version (1.2.0-RC.5) takes the cleanup lease: the text alone. */
+   private static final String PREVIOUS_ACQUIRE = "UPDATE printing_settings SET lease_token=?, lease_expires_at=? WHERE tenant_id=? AND (lease_expires_at IS NULL OR lease_expires_at<?)";
+
+
+
    /***************************************************************************
     ** An ISO-8601 text names one instant, whatever its offset or precision;
     ** anything else names none and is never guessed at.
@@ -496,6 +514,181 @@ class PrintingTimeColumnsTest
       assertFalse(fixture.service.deviceDeletionPlan(fixture.device).has("refusal"));
       assertNull(rows(fixture, "SELECT last_seen_time FROM printing_device").getFirst().opt("last_seen_time"));
       assertEquals("soon", rows(fixture, "SELECT last_seen_at FROM printing_device").getFirst().getString("last_seen_at"));
+   }
+
+
+
+   /***************************************************************************
+    ** The cleanup lease is taken only while the text is still the text the
+    ** date-time was brought up to. A node of the previous version that takes the
+    ** lease in between, with its own statement that writes the text alone, keeps
+    ** it: wherever its statement lands, this version does not take a live lease.
+    ***************************************************************************/
+   @Test
+   void aLeaseThePreviousVersionTakesInBetweenIsNotTakenAgain() throws Exception
+   {
+      // Just before this version's acquiring statement, and just before it brings the date-time up to the text.
+      for(String moment : List.of("UPDATE printing_settings SET lease_token=?, lease_expires_at=?, lease_expires_time=?", "SELECT tenant_id, create_date, modify_date, last_run_at"))
+      {
+         Fixture fixture = new Fixture();
+         fixture.service.getRetentionSettings();
+         AtomicInteger taken = new AtomicInteger(-1);
+         PrintingService service = new PrintingService(interleaving(fixture, moment, taken), "tenant-a");
+         assertEquals(0, service.runRetention(), moment);
+         assertEquals(1, taken.get(), "The previous version took the lease at: " + moment);
+         JSONObject lease = rows(fixture, "SELECT * FROM printing_settings").getFirst();
+         assertEquals("previous", lease.optString("lease_token"), moment);
+         assertFalse(lease.has("last_run_at"), "A cleanup ran beside that of the previous version: " + moment);
+         // Another node of the previous version is refused as well: the text it reads is that of the holder.
+         execute(fixture, PREVIOUS_ACQUIRE, "previous-2", Instant.now().plusSeconds(3600).toString(), "tenant-a", Instant.now().toString());
+         assertEquals("previous", rows(fixture, "SELECT lease_token FROM printing_settings").getFirst().getString("lease_token"));
+         // Once the holder releases it (its own statement), this version takes it and runs.
+         execute(fixture, "UPDATE printing_settings SET lease_token=NULL, lease_expires_at=NULL WHERE tenant_id=? AND lease_token=?", "tenant-a", "previous");
+         fixture.service.runRetention();
+         assertTrue(rows(fixture, "SELECT * FROM printing_settings").getFirst().has("last_run_at"), moment);
+      }
+   }
+
+
+
+   /***************************************************************************
+    ** The screens select by the removal date-time. A printer a node of the
+    ** previous version shared again (text emptied, date-time still set) and a
+    ** station it revoked and archived (text set, no date-time) are brought up to
+    ** their text when the Printing home is prepared, so a live printer is listed
+    ** and an archived station is not.
+    ***************************************************************************/
+   @Test
+   void theScreensFollowWhatThePreviousVersionArchivedAndSharedAgain() throws Exception
+   {
+      Fixture fixture = new Fixture();
+      fixture.service.removePrinter(fixture.device, "labels");
+      // The inventory statements of the previous version for an archived queue that is shared again, then an approval.
+      execute(fixture, "UPDATE printing_printer SET removed_at=NULL, enabled=0 WHERE device_id=? AND printer_id=? AND removed_at IS NOT NULL", fixture.device, "labels");
+      execute(fixture, "UPDATE printing_printer SET last_seen_at=?, available=1 WHERE device_id=? AND printer_id=?", Instant.now().toString(), fixture.device, "labels");
+      execute(fixture, "UPDATE printing_printer SET enabled=1 WHERE device_id=? AND printer_id=? AND removed_at IS NULL", fixture.device, "labels");
+      // Another station, revoked and archived through the previous version.
+      String archived = fixture.enroll("archived");
+      String when = Instant.now().toString();
+      execute(fixture, "UPDATE printing_device SET enabled=0, revoked_at=?, removed_at=? WHERE id=?", when, when, archived);
+      fixture.service.syncScreens();
+      JSONObject printer = rows(fixture, "SELECT removed_at, removed_time, last_seen_at, last_seen_time FROM printing_printer WHERE device_id=?", fixture.device).getFirst();
+      assertFalse(printer.has("removed_time"), "The printer is shared again and still carries a removal date-time");
+      assertEquals(PrintingTimes.column(printer.getString("last_seen_at")), printer.get("last_seen_time"));
+      JSONObject station = rows(fixture, "SELECT revoked_time, removed_time FROM printing_device WHERE id=?", archived).getFirst();
+      assertEquals(PrintingTimes.column(when), station.get("revoked_time"));
+      assertEquals(PrintingTimes.column(when), station.get("removed_time"));
+      QContext.init(PrintingTableStandardTest.instance(fixture), new QSession().withUser(new QUser().withIdReference("viewer")).withSecurityKeyValue("printing_tenant", "tenant-a").withPermission("printing_admin"));
+      try
+      {
+         QQueryFilter present = new QQueryFilter().withCriteria("removed_time", QCriteriaOperator.IS_BLANK);
+         assertEquals(List.of("labels"), new QueryAction().execute(new QueryInput().withTableName(PrintingTables.PRINTER).withFilter(present)).getRecords().stream().map(row -> row.getValueString("printer_id")).toList());
+         assertEquals(List.of(fixture.device), new QueryAction().execute(new QueryInput().withTableName(PrintingTables.DEVICE).withFilter(present)).getRecords().stream().map(row -> row.getValueString("id")).toList());
+      }
+      finally
+      {
+         QContext.clear();
+      }
+   }
+
+
+
+   /***************************************************************************
+    ** A row that has no creation time of its own and was written before it was
+    ** dated (a station the previous version enrolled, then a heartbeat through
+    ** this version) is created no later than it was last modified: by a read
+    ** that brings it up to date, and by the schema step on a later start.
+    ***************************************************************************/
+   @Test
+   void aRowIsNeverModifiedBeforeItWasCreated() throws Exception
+   {
+      for(boolean step : new boolean[] {false, true})
+      {
+         Fixture fixture = new Fixture();
+         fixture.submit("counted");
+         // As the INSERT of the previous version leaves the rows: no dates; the last contact of the station as text.
+         execute(fixture, "UPDATE printing_device SET last_seen_time=NULL, create_date=NULL, modify_date=NULL");
+         execute(fixture, "UPDATE printing_printer SET create_date=NULL, modify_date=NULL");
+         execute(fixture, "UPDATE printing_settings SET create_date=NULL, modify_date=NULL");
+         execute(fixture, "UPDATE printing_resource_usage SET create_date=NULL, modify_date=NULL");
+         // This version writes each of them.
+         fixture.service.heartbeat(fixture.device, new JSONObject().put("agentVersion", "test"));
+         fixture.service.enablePrinter(fixture.device, "labels", true);
+         fixture.service.saveRetentionSettings(30, true);
+         fixture.submit("counted again");
+         String code = fixture.service.createEnrollment("warehouse", "later").getString("enrollmentCode");
+         execute(fixture, "UPDATE printing_enrollment SET create_date=NULL, modify_date=NULL");
+         fixture.service.enroll(new JSONObject().put("enrollmentCode", code).put("deviceName", "later").put("agentVersion", "test"));
+         Thread.sleep(20);
+         if(step)
+         {
+            fixture.service.initialize();
+         }
+         else
+         {
+            fixture.service.syncScreens();
+         }
+         for(String table : step ? List.of("printing_device", "printing_printer", "printing_settings", "printing_resource_usage", "printing_enrollment") : List.of("printing_device"))
+         {
+            List<JSONObject> dated = rows(fixture, "SELECT create_date, modify_date FROM " + table);
+            assertFalse(dated.isEmpty(), table);
+            for(JSONObject row : dated)
+            {
+               LocalDateTime created = (LocalDateTime) row.get("create_date");
+               LocalDateTime modified = (LocalDateTime) row.get("modify_date");
+               assertFalse(modified.isBefore(created), table + (step ? " after the schema step" : " after a read") + ": modified " + modified + " before created " + created);
+            }
+         }
+      }
+   }
+
+
+
+   /***************************************************************************
+    ** A data source on the database of the fixture that runs the lease
+    ** statement of the previous version, once, on another connection, just
+    ** before this version prepares the statement that begins with the given
+    ** text.
+    ***************************************************************************/
+   private static DataSource interleaving(Fixture fixture, String moment, AtomicInteger taken)
+   {
+      return (DataSource) Proxy.newProxyInstance(PrintingTimeColumnsTest.class.getClassLoader(), new Class<?>[] {DataSource.class}, (proxy, method, arguments) ->
+      {
+         Object result = invoke(fixture.source, method, arguments);
+         if(!"getConnection".equals(method.getName()))
+         {
+            return result;
+         }
+         return Proxy.newProxyInstance(PrintingTimeColumnsTest.class.getClassLoader(), new Class<?>[] {Connection.class}, (connectionProxy, connectionMethod, connectionArguments) ->
+         {
+            if("prepareStatement".equals(connectionMethod.getName()) && String.valueOf(connectionArguments[0]).startsWith(moment) && taken.get() < 0)
+            {
+               try(Connection other = fixture.source.getConnection())
+               {
+                  Instant now = Instant.now();
+                  taken.set(PrintingService.update(other, PREVIOUS_ACQUIRE, "previous", now.plusSeconds(3600).toString(), "tenant-a", now.toString()));
+               }
+            }
+            return invoke(result, connectionMethod, connectionArguments);
+         });
+      });
+   }
+
+
+
+   /***************************************************************************
+    ** Reflective call that rethrows the real exception.
+    ***************************************************************************/
+   private static Object invoke(Object target, Method method, Object[] arguments) throws Throwable
+   {
+      try
+      {
+         return method.invoke(target, arguments);
+      }
+      catch(InvocationTargetException exception)
+      {
+         throw exception.getCause();
+      }
    }
 
 

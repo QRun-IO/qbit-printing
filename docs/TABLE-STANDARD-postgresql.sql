@@ -38,8 +38,13 @@
 --   3. Fills the existing rows in batches of 5000, each batch its own transaction, walking the primary key once. A
 --      station or a job waits only for a batch that holds its own row. No table is rewritten in one statement.
 --      The date-time comes from the text; create_date and modify_date from the row's creation time where it has one
---      (created_time; deleted_time for a deletion), otherwise the time of this step.
---   4. Builds the indexes the date-time comparisons use, CONCURRENTLY (no write waits for them).
+--      (created_time; deleted_time for a deletion), otherwise the time of this step. A row the previous version
+--      updated after its trigger was added and before the fill reached it already has a modify_date then; where the
+--      row has no creation time, its create_date is the earlier of that modify_date and the time of the fill, so no
+--      row is created after it was modified.
+--   4. Builds the indexes the date-time comparisons use, CONCURRENTLY (no write waits for them). An index of that
+--      name that is valid is left alone, so running the file again after the version is deployed drops nothing a
+--      query is using; an index a stopped build left invalid is dropped first and built again.
 --
 -- A text that is not a time (anything java.time.Instant.toString could not have written, with or without a numeric
 -- offset) never stops the step and is never guessed at: its date-time column stays NULL. The last statement of this
@@ -52,7 +57,8 @@
 --   * As plain SQL, outside a transaction block (psql -v ON_ERROR_STOP=1 -f ...). The CALL statements commit as they
 --     go and CREATE INDEX CONCURRENTLY cannot run inside a transaction; in a migration tool, give those statements
 --     "run outside a transaction" (Liquibase: runInTransaction:false) and split the file at the "-- step" comments.
---   * Every statement can be run again. An interrupted run is simply run again from the top.
+--   * Every statement can be run again, before and after the version is deployed. An interrupted run is simply run
+--     again from the top.
 --   * lock_timeout below makes a statement that needs a table for a moment (ALTER TABLE, CREATE TRIGGER), or a batch
 --     that waits for a row somebody holds, give up after five seconds instead of queueing every print station behind a
 --     long-running reader. Run the file again then.
@@ -152,7 +158,7 @@ COMMIT;
 
 CALL printing_backfill('printing_enrollment', 'code_hash',
    $s$expires_time = COALESCE(expires_time, printing_instant(expires_at)),
-      create_date = COALESCE(create_date, now() AT TIME ZONE 'UTC'),
+      create_date = COALESCE(create_date, LEAST(modify_date, now() AT TIME ZONE 'UTC')),
       modify_date = COALESCE(modify_date, now() AT TIME ZONE 'UTC')$s$,
    $s$create_date IS NULL OR modify_date IS NULL OR (expires_time IS NULL AND expires_at IS NOT NULL)$s$);
 
@@ -205,7 +211,7 @@ CALL printing_backfill('printing_device', 'id',
       control_last_poll_time = COALESCE(control_last_poll_time, printing_instant(control_last_poll_at)),
       revoked_time = COALESCE(revoked_time, printing_instant(revoked_at)),
       removed_time = COALESCE(removed_time, printing_instant(removed_at)),
-      create_date = COALESCE(create_date, now() AT TIME ZONE 'UTC'),
+      create_date = COALESCE(create_date, LEAST(modify_date, now() AT TIME ZONE 'UTC')),
       modify_date = COALESCE(modify_date, now() AT TIME ZONE 'UTC')$s$,
    $s$create_date IS NULL OR modify_date IS NULL OR (last_seen_time IS NULL AND last_seen_at IS NOT NULL)
       OR (control_last_poll_time IS NULL AND control_last_poll_at IS NOT NULL) OR (revoked_time IS NULL AND revoked_at IS NOT NULL)
@@ -252,7 +258,7 @@ COMMIT;
 CALL printing_backfill('printing_printer', 'id',
    $s$last_seen_time = COALESCE(last_seen_time, printing_instant(last_seen_at)),
       removed_time = COALESCE(removed_time, printing_instant(removed_at)),
-      create_date = COALESCE(create_date, now() AT TIME ZONE 'UTC'),
+      create_date = COALESCE(create_date, LEAST(modify_date, now() AT TIME ZONE 'UTC')),
       modify_date = COALESCE(modify_date, now() AT TIME ZONE 'UTC')$s$,
    $s$create_date IS NULL OR modify_date IS NULL OR (last_seen_time IS NULL AND last_seen_at IS NOT NULL) OR (removed_time IS NULL AND removed_at IS NOT NULL)$s$);
 
@@ -298,7 +304,7 @@ COMMIT;
 CALL printing_backfill('printing_job', 'id',
    $s$created_time = COALESCE(created_time, printing_instant(created_at)),
       completed_time = COALESCE(completed_time, printing_instant(completed_at)),
-      create_date = COALESCE(create_date, created_time, printing_instant(created_at), now() AT TIME ZONE 'UTC'),
+      create_date = COALESCE(create_date, created_time, printing_instant(created_at), LEAST(modify_date, now() AT TIME ZONE 'UTC')),
       modify_date = COALESCE(modify_date, created_time, printing_instant(created_at), now() AT TIME ZONE 'UTC')$s$,
    $s$create_date IS NULL OR modify_date IS NULL OR (created_time IS NULL AND created_at IS NOT NULL) OR (completed_time IS NULL AND completed_at IS NOT NULL)$s$);
 
@@ -339,7 +345,7 @@ COMMIT;
 
 CALL printing_backfill('printing_event', 'id',
    $s$created_time = COALESCE(created_time, printing_instant(created_at)),
-      create_date = COALESCE(create_date, created_time, printing_instant(created_at), now() AT TIME ZONE 'UTC'),
+      create_date = COALESCE(create_date, created_time, printing_instant(created_at), LEAST(modify_date, now() AT TIME ZONE 'UTC')),
       modify_date = COALESCE(modify_date, created_time, printing_instant(created_at), now() AT TIME ZONE 'UTC')$s$,
    $s$create_date IS NULL OR modify_date IS NULL OR (created_time IS NULL AND created_at IS NOT NULL)$s$);
 
@@ -384,7 +390,7 @@ COMMIT;
 CALL printing_backfill('printing_device_command', 'id',
    $s$created_time = COALESCE(created_time, printing_instant(created_at)),
       expires_time = COALESCE(expires_time, printing_instant(expires_at)),
-      create_date = COALESCE(create_date, created_time, printing_instant(created_at), now() AT TIME ZONE 'UTC'),
+      create_date = COALESCE(create_date, created_time, printing_instant(created_at), LEAST(modify_date, now() AT TIME ZONE 'UTC')),
       modify_date = COALESCE(modify_date, created_time, printing_instant(created_at), now() AT TIME ZONE 'UTC')$s$,
    $s$create_date IS NULL OR modify_date IS NULL OR (created_time IS NULL AND created_at IS NOT NULL) OR (expires_time IS NULL AND expires_at IS NOT NULL)$s$);
 
@@ -425,7 +431,7 @@ COMMIT;
 
 CALL printing_backfill('printing_document_orphan', 'id',
    $s$created_time = COALESCE(created_time, printing_instant(created_at)),
-      create_date = COALESCE(create_date, created_time, printing_instant(created_at), now() AT TIME ZONE 'UTC'),
+      create_date = COALESCE(create_date, created_time, printing_instant(created_at), LEAST(modify_date, now() AT TIME ZONE 'UTC')),
       modify_date = COALESCE(modify_date, created_time, printing_instant(created_at), now() AT TIME ZONE 'UTC')$s$,
    $s$create_date IS NULL OR modify_date IS NULL OR (created_time IS NULL AND created_at IS NOT NULL)$s$);
 
@@ -468,7 +474,7 @@ COMMIT;
 
 CALL printing_backfill('printing_admission_event', 'id',
    $s$created_time = COALESCE(created_time, printing_instant(created_at)),
-      create_date = COALESCE(create_date, created_time, printing_instant(created_at), now() AT TIME ZONE 'UTC'),
+      create_date = COALESCE(create_date, created_time, printing_instant(created_at), LEAST(modify_date, now() AT TIME ZONE 'UTC')),
       modify_date = COALESCE(modify_date, created_time, printing_instant(created_at), now() AT TIME ZONE 'UTC')$s$,
    $s$create_date IS NULL OR modify_date IS NULL OR (created_time IS NULL AND created_at IS NOT NULL)$s$);
 
@@ -508,7 +514,7 @@ COMMIT;
 CALL printing_backfill('printing_settings', 'tenant_id',
    $s$last_run_time = COALESCE(last_run_time, printing_instant(last_run_at)),
       lease_expires_time = COALESCE(lease_expires_time, printing_instant(lease_expires_at)),
-      create_date = COALESCE(create_date, now() AT TIME ZONE 'UTC'),
+      create_date = COALESCE(create_date, LEAST(modify_date, now() AT TIME ZONE 'UTC')),
       modify_date = COALESCE(modify_date, now() AT TIME ZONE 'UTC')$s$,
    $s$create_date IS NULL OR modify_date IS NULL OR (last_run_time IS NULL AND last_run_at IS NOT NULL) OR (lease_expires_time IS NULL AND lease_expires_at IS NOT NULL)$s$);
 
@@ -529,7 +535,7 @@ COMMIT;
 BEGIN;
 SELECT set_config('printing.backfill', 'on', true);
 UPDATE printing_resource_usage
-   SET create_date = COALESCE(create_date, now() AT TIME ZONE 'UTC'), modify_date = COALESCE(modify_date, now() AT TIME ZONE 'UTC')
+   SET create_date = COALESCE(create_date, LEAST(modify_date, now() AT TIME ZONE 'UTC')), modify_date = COALESCE(modify_date, now() AT TIME ZONE 'UTC')
  WHERE create_date IS NULL OR modify_date IS NULL;
 COMMIT;
 
@@ -559,27 +565,46 @@ UPDATE printing_deletion
 --   printing_command_pending_time_idx           beside printing_command_pending_idx (tenant_id, device_id, status, expires_at): command expiry
 --   printing_admission_tenant_created_idx       beside printing_admission_tenant_time_idx (tenant_id, created_at): hourly limit of a tenant
 --   printing_admission_device_created_idx       beside printing_admission_device_time_idx (tenant_id, device_id, created_at): hourly limit of a station
--- DROP ... IF EXISTS first, so that an index an interrupted run left INVALID is built again.
--- No lock_timeout here: a concurrent build waits for the transactions that were open when it started and blocks nobody.
+-- A valid index of the name is kept (IF NOT EXISTS): running this step again, also after the version is deployed, drops
+-- nothing a query is using. A concurrent build that was stopped leaves its index behind INVALID; IF NOT EXISTS would
+-- keep that too, so exactly those are dropped first, by the catalog's own word (pg_index.indisvalid). DROP INDEX
+-- CONCURRENTLY cannot be made conditional in plain SQL, so the block uses a plain DROP INDEX: it needs the table for
+-- an instant, and no query can be using an invalid index. lock_timeout (still set) makes it give up after five
+-- seconds rather than queue behind a long-running reader; run the step again then.
 
+DO
+$$
+DECLARE
+   broken regclass;
+BEGIN
+   FOR broken IN
+      SELECT i.indexrelid::regclass
+        FROM pg_index i
+        JOIN pg_class c ON c.oid = i.indexrelid
+       WHERE NOT i.indisvalid
+         AND i.indrelid IN ('printing_job'::regclass, 'printing_document_orphan'::regclass, 'printing_device'::regclass,
+                            'printing_device_command'::regclass, 'printing_admission_event'::regclass)
+         AND c.relname IN ('printing_job_dispatch_time_idx', 'printing_job_created_time_idx', 'printing_job_retention_completed_time_idx',
+                           'printing_orphan_tenant_time_idx', 'printing_device_tenant_time_idx', 'printing_command_owner_time_idx',
+                           'printing_command_pending_time_idx', 'printing_admission_tenant_created_idx', 'printing_admission_device_created_idx')
+   LOOP
+      EXECUTE format('DROP INDEX %s', broken);
+   END LOOP;
+END
+$$;
+
+-- No lock_timeout for the builds: a concurrent build waits for the transactions that were open when it started and
+-- blocks nobody.
 RESET lock_timeout;
-DROP INDEX CONCURRENTLY IF EXISTS printing_job_dispatch_time_idx;
-CREATE INDEX CONCURRENTLY printing_job_dispatch_time_idx ON printing_job (tenant_id, device_id, status, created_time, id);
+CREATE INDEX CONCURRENTLY IF NOT EXISTS printing_job_dispatch_time_idx ON printing_job (tenant_id, device_id, status, created_time, id);
 CREATE INDEX CONCURRENTLY IF NOT EXISTS printing_job_created_time_idx ON printing_job (tenant_id, created_time, id);
-DROP INDEX CONCURRENTLY IF EXISTS printing_job_retention_completed_time_idx;
-CREATE INDEX CONCURRENTLY printing_job_retention_completed_time_idx ON printing_job (tenant_id, content_available, status, completed_time, id);
-DROP INDEX CONCURRENTLY IF EXISTS printing_orphan_tenant_time_idx;
-CREATE INDEX CONCURRENTLY printing_orphan_tenant_time_idx ON printing_document_orphan (tenant_id, created_time, id);
-DROP INDEX CONCURRENTLY IF EXISTS printing_device_tenant_time_idx;
-CREATE INDEX CONCURRENTLY printing_device_tenant_time_idx ON printing_device (tenant_id, last_seen_time);
-DROP INDEX CONCURRENTLY IF EXISTS printing_command_owner_time_idx;
-CREATE INDEX CONCURRENTLY printing_command_owner_time_idx ON printing_device_command (tenant_id, device_id, created_time, id);
-DROP INDEX CONCURRENTLY IF EXISTS printing_command_pending_time_idx;
-CREATE INDEX CONCURRENTLY printing_command_pending_time_idx ON printing_device_command (tenant_id, device_id, status, expires_time);
-DROP INDEX CONCURRENTLY IF EXISTS printing_admission_tenant_created_idx;
-CREATE INDEX CONCURRENTLY printing_admission_tenant_created_idx ON printing_admission_event (tenant_id, created_time);
-DROP INDEX CONCURRENTLY IF EXISTS printing_admission_device_created_idx;
-CREATE INDEX CONCURRENTLY printing_admission_device_created_idx ON printing_admission_event (tenant_id, device_id, created_time);
+CREATE INDEX CONCURRENTLY IF NOT EXISTS printing_job_retention_completed_time_idx ON printing_job (tenant_id, content_available, status, completed_time, id);
+CREATE INDEX CONCURRENTLY IF NOT EXISTS printing_orphan_tenant_time_idx ON printing_document_orphan (tenant_id, created_time, id);
+CREATE INDEX CONCURRENTLY IF NOT EXISTS printing_device_tenant_time_idx ON printing_device (tenant_id, last_seen_time);
+CREATE INDEX CONCURRENTLY IF NOT EXISTS printing_command_owner_time_idx ON printing_device_command (tenant_id, device_id, created_time, id);
+CREATE INDEX CONCURRENTLY IF NOT EXISTS printing_command_pending_time_idx ON printing_device_command (tenant_id, device_id, status, expires_time);
+CREATE INDEX CONCURRENTLY IF NOT EXISTS printing_admission_tenant_created_idx ON printing_admission_event (tenant_id, created_time);
+CREATE INDEX CONCURRENTLY IF NOT EXISTS printing_admission_device_created_idx ON printing_admission_event (tenant_id, device_id, created_time);
 
 -- step 13: report ------------------------------------------------------------------------------------------------------
 -- Texts that are not a time, by column (their date-time is NULL). Expect no rows. Counts only, never a value.

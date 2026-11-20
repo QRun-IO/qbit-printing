@@ -42,11 +42,43 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
  ** canonical JSON, with a recorded answer. The recorded answer does not depend
  ** on how the service stores or compares time, so this test passes unchanged on
  ** a version that kept time as text only and on one that compares date-times.
+ **
+ ** Every time a payload carries is given nine digits in at least one row: the
+ ** creation of a job (also inside the history cursor), the last contact of a
+ ** station and of a printer, the last control poll, creation and expiry of a
+ ** command, the last cleanup run, the acceptance of a retained job and the
+ ** recording of a device observation. A date-time column holds six, so an
+ ** answer that is produced from one instead of from the text fails here.
  *******************************************************************************/
 class PrintingWirePayloadTest
 {
+   private static final String RETAINED = RetainedPrintFacade.key("request-r");
+
    private static final String EXPECTED = """
       {
+        "acceptance": {
+          "acceptedAt": "2026-03-04T05:06:10.000001234Z",
+          "acceptedEventId": "accepted-r",
+          "binding": {
+            "actorId": "actor-1",
+            "deviceId": "<station>",
+            "options": {
+              "copies": 1,
+              "scale": "ACTUAL_SIZE"
+            },
+            "printerId": "labels",
+            "printerRecordId": "<printer>",
+            "requestId": "request-r",
+            "source": {
+              "mediaType": "application/vnd.zebra-zpl",
+              "sha256": "ed8e714af3487078dad40759796e3ef97afc4585bce78a8c65741604100c436a",
+              "sizeBytes": 6
+            },
+            "tenantId": "tenant-a",
+            "title": "retained"
+          },
+          "jobId": "00000000-0000-4000-8000-000000000004"
+        },
         "byKey": {
           "contentLength": 6,
           "contentSha256": "ed8e714af3487078dad40759796e3ef97afc4585bce78a8c65741604100c436a",
@@ -162,7 +194,7 @@ class PrintingWirePayloadTest
                 "revision": 0
               },
               "lastAppliedRevision": 0,
-              "lastPollAt": "2026-03-04T05:06:08Z",
+              "lastPollAt": "2026-03-04T05:06:08.000000009Z",
               "supported": true
             },
             "deviceId": "<station>",
@@ -182,6 +214,23 @@ class PrintingWirePayloadTest
             {
               "contentLength": 6,
               "contentSha256": "ed8e714af3487078dad40759796e3ef97afc4585bce78a8c65741604100c436a",
+              "createdAt": "2026-03-04T05:06:10.000001Z",
+              "deviceId": "<station>",
+              "format": "ZPL",
+              "jobId": "00000000-0000-4000-8000-000000000004",
+              "message": "",
+              "options": {
+                "copies": 1,
+                "scale": "ACTUAL_SIZE"
+              },
+              "printerId": "labels",
+              "spoolerJobId": "",
+              "status": "QUEUED",
+              "title": "retained"
+            },
+            {
+              "contentLength": 6,
+              "contentSha256": "ed8e714af3487078dad40759796e3ef97afc4585bce78a8c65741604100c436a",
               "createdAt": "2026-03-04T05:06:09.123456789Z",
               "deviceId": "<station>",
               "format": "ZPL",
@@ -195,7 +244,16 @@ class PrintingWirePayloadTest
               "spoolerJobId": "",
               "status": "QUEUED",
               "title": "third"
-            },
+            }
+          ],
+          "nextCursor": "eyJjcmVhdGVkQXQiOiIyMDI2LTAzLTA0VDA1OjA2OjA5LjEyMzQ1Njc4OVoiLCJqb2JJZCI6IjAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMyJ9"
+        },
+        "historyCursor": {
+          "createdAt": "2026-03-04T05:06:09.123456789Z",
+          "jobId": "00000000-0000-4000-8000-000000000003"
+        },
+        "historyNext": {
+          "jobs": [
             {
               "contentLength": 6,
               "contentSha256": "ed8e714af3487078dad40759796e3ef97afc4585bce78a8c65741604100c436a",
@@ -212,16 +270,7 @@ class PrintingWirePayloadTest
               "spoolerJobId": "",
               "status": "QUEUED",
               "title": "second"
-            }
-          ],
-          "nextCursor": "eyJjcmVhdGVkQXQiOiIyMDI2LTAzLTA0VDA1OjA2OjA4LjUwMFoiLCJqb2JJZCI6IjAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMiJ9"
-        },
-        "historyCursor": {
-          "createdAt": "2026-03-04T05:06:08.500Z",
-          "jobId": "00000000-0000-4000-8000-000000000002"
-        },
-        "historyNext": {
-          "jobs": [
+            },
             {
               "contentLength": 6,
               "contentSha256": "ed8e714af3487078dad40759796e3ef97afc4585bce78a8c65741604100c436a",
@@ -259,6 +308,34 @@ class PrintingWirePayloadTest
           "status": "QUEUED",
           "title": "third"
         },
+        "observation": {
+          "acceptance": {
+            "acceptedAt": "2026-03-04T05:06:10.000001234Z",
+            "acceptedEventId": "accepted-r",
+            "binding": {
+              "actorId": "actor-1",
+              "deviceId": "<station>",
+              "options": {
+                "copies": 1,
+                "scale": "ACTUAL_SIZE"
+              },
+              "printerId": "labels",
+              "printerRecordId": "<printer>",
+              "requestId": "request-r",
+              "source": {
+                "mediaType": "application/vnd.zebra-zpl",
+                "sha256": "ed8e714af3487078dad40759796e3ef97afc4585bce78a8c65741604100c436a",
+                "sizeBytes": 6
+              },
+              "tenantId": "tenant-a",
+              "title": "retained"
+            },
+            "jobId": "00000000-0000-4000-8000-000000000004"
+          },
+          "recordedAt": "2026-03-04T05:06:11.987654321Z",
+          "spoolerJobId": null,
+          "state": "RECEIVED"
+        },
         "poll": {
           "commands": [
             {
@@ -288,7 +365,7 @@ class PrintingWirePayloadTest
             "formats": [
               "ZPL"
             ],
-            "lastSeenAt": "2026-03-04T05:06:07.120Z",
+            "lastSeenAt": "2026-03-04T05:06:07.120456789Z",
             "location": "",
             "mediaProfiles": [],
             "name": "Labels",
@@ -348,6 +425,23 @@ class PrintingWirePayloadTest
             "spoolerJobId": "",
             "status": "QUEUED",
             "title": "third"
+          },
+          {
+            "contentLength": 6,
+            "contentSha256": "ed8e714af3487078dad40759796e3ef97afc4585bce78a8c65741604100c436a",
+            "createdAt": "2026-03-04T05:06:10.000001Z",
+            "deviceId": "<station>",
+            "format": "ZPL",
+            "jobId": "00000000-0000-4000-8000-000000000004",
+            "message": "",
+            "options": {
+              "copies": 1,
+              "scale": "ACTUAL_SIZE"
+            },
+            "printerId": "labels",
+            "spoolerJobId": "",
+            "status": "QUEUED",
+            "title": "retained"
           }
         ],
         "retention": {
@@ -378,6 +472,7 @@ class PrintingWirePayloadTest
       service.inventory(station, new JSONArray().put(new JSONObject().put("printerId", "labels").put("name", "Labels").put("status", "READY").put("formats", new JSONArray(List.of("ZPL")))));
       service.enablePrinter(station, "labels", true);
       service.deviceControlPoll(station, poll());
+      String printerRow;
       String seed = service.submit(new JSONObject().put("deviceId", station).put("printerId", "labels").put("title", "seed").put("format", "ZPL")
          .put("contentBase64", Base64.getEncoder().encodeToString("^XA^XZ".getBytes(StandardCharsets.UTF_8))).put("idempotencyKey", "seed")).getString("jobId");
       service.getRetentionSettings();
@@ -389,6 +484,17 @@ class PrintingWirePayloadTest
          PrintingService.update(connection, job, "00000000-0000-4000-8000-000000000001", "first", "key-1", "2026-03-04T05:06:07Z", seed);
          PrintingService.update(connection, job, "00000000-0000-4000-8000-000000000002", "second", "key-2", "2026-03-04T05:06:08.500Z", seed);
          PrintingService.update(connection, job, "00000000-0000-4000-8000-000000000003", "third", "key-3", "2026-03-04T05:06:09.123456789Z", seed);
+         // A job accepted from a retained source, with its acceptance and one device observation, as a released version recorded them.
+         JSONObject copied = PrintingService.query(connection, "SELECT content_hash, printer_row_id FROM printing_job WHERE id=?", seed).getFirst();
+         printerRow = copied.getString("printer_row_id");
+         PrintingService.update(connection, job, "00000000-0000-4000-8000-000000000004", "retained", RETAINED, "2026-03-04T05:06:10.000001Z", seed);
+         JSONObject binding = new JSONObject().put("tenantId", "tenant-a").put("actorId", "actor-1").put("requestId", "request-r").put("deviceId", station).put("printerId", "labels")
+            .put("printerRecordId", printerRow).put("title", "retained").put("options", new JSONObject().put("copies", 1).put("scale", "ACTUAL_SIZE"))
+            .put("source", new JSONObject().put("sha256", copied.getString("content_hash")).put("sizeBytes", 6).put("mediaType", "application/vnd.zebra-zpl"));
+         PrintingService.update(connection, "UPDATE printing_job SET retained_actor_id=?, retained_binding_json=?, accepted_event_id=? WHERE id=?", "actor-1", binding.toString(), "accepted-r", "00000000-0000-4000-8000-000000000004");
+         String event = "INSERT INTO printing_event (id, job_id, status, event_json, created_at, event_origin) VALUES (?, ?, ?, ?, ?, ?)";
+         PrintingService.update(connection, event, "accepted-r", "00000000-0000-4000-8000-000000000004", "QUEUED", "{\"type\":\"ACCEPTED\",\"origin\":\"SERVER_ACCEPTANCE\",\"status\":\"QUEUED\"}", "2026-03-04T05:06:10.000001234Z", "SERVER_ACCEPTANCE");
+         PrintingService.update(connection, event, "observed-r", "00000000-0000-4000-8000-000000000004", "RECEIVED", "{\"eventId\":\"observed-r\",\"status\":\"RECEIVED\"}", "2026-03-04T05:06:11.987654321Z", "DEVICE_OBSERVATION");
          PrintingService.update(connection, "DELETE FROM printing_job WHERE id=?", seed);
          // Commands as a released version recorded them: one waiting, one whose time ran out, one answered.
          String command = "INSERT INTO printing_device_command (id,tenant_id,device_id,request_id,action,actor,request_json,status,created_at,expires_at,result_code,receipt_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)";
@@ -400,8 +506,8 @@ class PrintingWirePayloadTest
             "{\"requestId\":\"request-c\",\"issuedAt\":\"2026-03-04T05:07:02.123456789Z\",\"action\":\"REFRESH_INVENTORY\"}", "SUCCEEDED", "2026-03-04T05:07:02.123456789Z", "2026-03-04T05:22:02.123456789Z", null,
             "{\"receiptId\":\"receipt-c\",\"outcome\":\"INVENTORY_REFRESHED\",\"completedAt\":\"2026-03-04T05:07:03.250Z\"}");
          // The station, its printer and the cleanup as a released version last wrote them.
-         PrintingService.update(connection, "UPDATE printing_device SET last_seen_at=?, control_last_poll_at=? WHERE id=?", "2026-03-04T05:06:07.123456789Z", "2026-03-04T05:06:08Z", station);
-         PrintingService.update(connection, "UPDATE printing_printer SET last_seen_at=? WHERE device_id=?", "2026-03-04T05:06:07.120Z", station);
+         PrintingService.update(connection, "UPDATE printing_device SET last_seen_at=?, control_last_poll_at=? WHERE id=?", "2026-03-04T05:06:07.123456789Z", "2026-03-04T05:06:08.000000009Z", station);
+         PrintingService.update(connection, "UPDATE printing_printer SET last_seen_at=? WHERE device_id=?", "2026-03-04T05:06:07.120456789Z", station);
          PrintingService.update(connection, "UPDATE printing_settings SET last_run_at=?, last_run_count=3, last_run_error='' WHERE tenant_id=?", "2026-03-04T05:08:00.000000001Z", "tenant-a");
       }
       JSONObject answers = new JSONObject();
@@ -415,6 +521,8 @@ class PrintingWirePayloadTest
       answers.put("historyCursor", new JSONObject(new String(Base64.getUrlDecoder().decode(newest.getString("nextCursor")), StandardCharsets.UTF_8)));
       answers.put("historyNext", service.jobsPage(2, newest.getString("nextCursor")));
       answers.put("queued", service.queuedJobs(station));
+      answers.put("acceptance", service.findRetained(RETAINED, null));
+      answers.put("observation", service.retainedObservation(RETAINED, "observed-r"));
       answers.put("command", service.getDeviceCommand(station, "00000000-0000-4000-8000-00000000000b"));
       JSONObject commands = service.deviceCommandsPage(station, 2, null);
       answers.put("commands", commands);
@@ -424,7 +532,7 @@ class PrintingWirePayloadTest
       poll.put("serverTime", "<now>");
       answers.put("poll", poll);
       answers.put("commandAfterPoll", service.getDeviceCommand(station, "00000000-0000-4000-8000-00000000000b"));
-      assertEquals(EXPECTED.strip(), canonical(answers, 0).replace(station, "<station>"));
+      assertEquals(EXPECTED.strip(), canonical(answers, 0).replace(station, "<station>").replace(printerRow, "<printer>"));
    }
 
 

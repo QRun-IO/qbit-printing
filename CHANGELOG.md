@@ -326,6 +326,8 @@ this version. The names of the QQQ time fields change (below).**
   A date-time column is a `TIMESTAMP` without time zone that holds UTC at microseconds; the
   digits a text has beyond the sixth are dropped, not rounded. The service binds and reads
   it as a UTC wall time, so neither the JVM's nor the session's time zone plays a part.
+  (`printing_job.created_time` as 1.2.0-RC.1 to RC.5 wrote it is the exception: the driver
+  rounded it, so it can be one microsecond later than its text. It is left as it is.)
 - **This is the first of two steps.** Now: the date-time columns are added, written and
   compared. The text columns stay and are **still written, with exactly the text they always
   held**, on every write, because the previous version may be running against the same
@@ -355,6 +357,20 @@ this version. The names of the QQQ time fields change (below).**
   without writing. The schema step for PostgreSQL adds triggers that do the same in the
   database, which also covers a screen that filters or sorts by a date-time field while
   the previous version is still writing.
+  - The cleanup lease is taken only while its text is still the text the date-time was
+    brought up to (`lease_expires_at IS NOT DISTINCT FROM` the text read before). A node of
+    the previous version takes the lease with one statement that writes the text alone;
+    wherever that statement lands, this version does not take a lease that is held.
+  - Preparing the Printing home brings up every station of the tenant and every printer
+    that either column says is archived, so a printer the previous version shared again
+    does not stay hidden from the selectors and lists that filter on `removed_time`, and a
+    station it revoked or archived does not stay listed. Without the triggers, such a row
+    follows when the home is next prepared, the station next reports its inventory through
+    this version, or cleanup next runs.
+  - A row the previous version inserted has no dates where the schema gives them no
+    default. It gets both when the service first reads it: its creation time where it has
+    one, otherwise the present, and never a `create_date` later than a `modify_date` this
+    version has given it in the meantime. The schema steps follow the same rule.
 - **A text that is not a time** (nothing the service ever wrote: it writes
   `Instant.toString()`) does not stop the schema step and is never guessed at. Its
   date-time column is empty, a warning counts such values by table, and the PostgreSQL step
@@ -412,10 +428,12 @@ Upgrade notes for a host:
   row read), a trigger for each table that keeps the new columns true for what the previous
   version writes, fills the existing rows 5000 at a time, each batch its own transaction,
   and builds the indexes `CONCURRENTLY`. No table is rewritten or held in one statement,
-  and every statement can be run again. Run it outside a transaction block; in a migration
-  tool, the `CALL` and `CREATE INDEX CONCURRENTLY` statements run outside a transaction.
-  The previous version keeps working on the resulting schema for as long as it runs,
-  including after a rollback of the application.
+  and every statement can be run again, also after the version is deployed: an index that
+  is valid is left alone, and only one a stopped build left invalid is dropped and built
+  again. Run it outside a transaction block; in a migration tool, the `CALL` and `CREATE
+  INDEX CONCURRENTLY` statements run outside a transaction. The previous version keeps
+  working on the resulting schema for as long as it runs, including after a rollback of
+  the application.
 - **Declare the new columns `TIMESTAMP WITHOUT TIME ZONE`**, as `created_time` and
   `deleted_time` already are. The library binds and reads UTC wall times.
 - **Keep the new columns last** in `printing_admission_event` and
@@ -457,8 +475,12 @@ build. It was run by hand on PostgreSQL 17, on a schema and a history written by
 1.2.0-RC.5 (300,000 jobs and 900,000 job events, some texts deliberately not a time): about
 a minute and a half, no table rewritten, the previous version writing throughout without
 an error; then the previous version and this one took turns on the migrated schema, and
-every row had both dates and date-times equal to its text. `initialize()` of this version
-was run the same way on an empty PostgreSQL database and on one 1.2.0-RC.5 had created.
+every row had both dates, none modified before it was created, and every date-time held
+the instant of its text, with one exception: a `printing_job.created_time` that
+1.2.0-RC.5 wrote can be one microsecond later than its text, because that version let
+the driver round a seventh digit where this one drops it. Such a value is left as it is.
+Run again after that, the file dropped no index. `initialize()` of this version was run
+the same way on an empty PostgreSQL database and on one 1.2.0-RC.5 had created.
 
 ## 1.1.2
 

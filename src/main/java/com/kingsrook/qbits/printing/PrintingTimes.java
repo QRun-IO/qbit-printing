@@ -243,9 +243,9 @@ final class PrintingTimes
       {
          unreadable += backfill(connection, columns, migrated);
       }
-      // The two tables without a time kept as text: a deletion is dated by the time it records, a usage counter by this step.
+      // The two tables without a time kept as text: a deletion is dated by the time it records, a usage counter by this step (or by the modify_date this version has given it since, when that is earlier).
       PrintingService.update(connection, "UPDATE printing_deletion SET create_date=COALESCE(create_date, deleted_time), modify_date=COALESCE(modify_date, deleted_time) WHERE create_date IS NULL OR modify_date IS NULL");
-      PrintingService.update(connection, "UPDATE printing_resource_usage SET create_date=COALESCE(create_date, ?), modify_date=COALESCE(modify_date, ?) WHERE create_date IS NULL OR modify_date IS NULL", migrated, migrated);
+      PrintingService.update(connection, "UPDATE printing_resource_usage SET create_date=COALESCE(create_date, CASE WHEN modify_date<? THEN modify_date ELSE ? END), modify_date=COALESCE(modify_date, ?) WHERE create_date IS NULL OR modify_date IS NULL", migrated, migrated, migrated);
       if(unreadable > 0)
       {
          LOG.warn("The printing schema step left date-time columns empty: their text is not a time", logPair("values", unreadable));
@@ -261,8 +261,10 @@ final class PrintingTimes
     ** previous version wrote in between.
     **
     ** create_date and modify_date of a row that has a creation time are that
-    ** time; of any other row, the time of this step. A text that is not a time
-    ** leaves its date-time column empty and is counted; the count is returned.
+    ** time; of any other row, the time of this step (its create_date is the
+    ** modify_date it already carries when that is earlier). A text that is not
+    ** a time leaves its date-time column empty and is counted; the count is
+    ** returned.
     ***************************************************************************/
    private static int backfill(Connection connection, Columns columns, LocalDateTime migrated) throws SQLException
    {
@@ -307,13 +309,15 @@ final class PrintingTimes
                   }
                   created = "created".equals(stem) ? stored : created;
                }
-               for(String date : List.of("create_date", "modify_date"))
+               if(row.isNull("create_date"))
                {
-                  if(row.isNull(date))
-                  {
-                     update.append(update.isEmpty() ? "" : ", ").append(date).append("=?");
-                     assigned.add(created == null ? migrated : created);
-                  }
+                  update.append(update.isEmpty() ? "" : ", ").append("create_date=?");
+                  assigned.add(createDate(created, row, migrated));
+               }
+               if(row.isNull("modify_date"))
+               {
+                  update.append(update.isEmpty() ? "" : ", ").append("modify_date=?");
+                  assigned.add(created == null ? migrated : created);
                }
                if(!update.isEmpty())
                {
@@ -353,7 +357,8 @@ final class PrintingTimes
     ** moved: this records what an earlier write meant, it is not a change. A row
     ** the previous version inserted has no dates at all (where the schema gives
     ** them no default); it gets both here: its creation time where it has one,
-    ** otherwise the present.
+    ** otherwise the present, and never a create_date later than a modify_date
+    ** this version has given it in the meantime.
     **
     ** The rows are walked in key order, a few hundred at a time, so every row
     ** the predicate selects is reached however many there are, and a row whose
@@ -395,6 +400,23 @@ final class PrintingTimes
 
 
    /***************************************************************************
+    ** The create_date of a row that has none: its creation time where it has
+    ** one. Where it has none, the present, or the modify_date the row already
+    ** carries when that is earlier (this version wrote the row before it was
+    ** dated): a row is never created after it was modified.
+    ***************************************************************************/
+   private static LocalDateTime createDate(@Nullable LocalDateTime creation, JSONObject row, LocalDateTime present)
+   {
+      if(creation != null)
+      {
+         return creation;
+      }
+      return row.opt("modify_date") instanceof LocalDateTime modified && modified.isBefore(present) ? modified : present;
+   }
+
+
+
+   /***************************************************************************
     ** Bring the date-time columns of one row up to its text; counts[0] is the
     ** number of rows written, counts[1] the number of texts that are not a time.
     ***************************************************************************/
@@ -423,10 +445,10 @@ final class PrintingTimes
       if(row.isNull("create_date") || row.isNull("modify_date"))
       {
          LocalDateTime created = columns.stems().contains("created") ? column(row.optString("created_at", null)) : null;
-         LocalDateTime dated = created == null ? now() : created;
+         LocalDateTime present = now();
          update.append(update.isEmpty() ? "" : ", ").append("create_date=COALESCE(create_date, ?), modify_date=COALESCE(modify_date, ?)");
-         assigned.add(dated);
-         assigned.add(dated);
+         assigned.add(createDate(created, row, present));
+         assigned.add(created == null ? present : created);
       }
       if(!update.isEmpty())
       {
