@@ -253,7 +253,7 @@ class PrintingTableStandardTest
       }
       for(JSONObject row : rows(fixture, "SELECT * FROM printing_deletion"))
       {
-         assertEquals(PrintingTimes.micros(((LocalDateTime) row.get("deleted_time")).toInstant(java.time.ZoneOffset.UTC)), PrintingTimes.micros(((LocalDateTime) row.get("create_date")).toInstant(java.time.ZoneOffset.UTC)));
+         assertEquals(row.get("deleted_time"), row.get("create_date"));
       }
    }
 

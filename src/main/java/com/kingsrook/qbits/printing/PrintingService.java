@@ -1368,9 +1368,10 @@ public class PrintingService
    private void recordDeletion(Connection connection, String kind, String recordId, String name, @Nullable String computer, @Nullable String queue, @Nullable String facility, @Nullable String deviceId,
       String actor, Instant now, int printers, int cancelled, int unknown, long kept) throws SQLException
    {
-      // A deletion is written once and never changed: create_date and modify_date are the time of the deletion.
+      // A deletion is written once and never changed: create_date and modify_date are the time of the deletion, the very value of deleted_time.
+      LocalDateTime deleted = PrintingTimes.column(now);
       update(connection, "INSERT INTO printing_deletion (id, tenant_id, kind, record_id, name, computer_name, queue_name, facility_id, device_id, actor, deleted_time, printer_count, cancelled_job_count, unknown_job_count, kept_job_count, create_date, modify_date) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-         UUID.randomUUID().toString(), tenantId, kind, recordId, name, computer, queue, facility, deviceId, actor, java.time.LocalDateTime.ofInstant(now, java.time.ZoneOffset.UTC), printers, cancelled, unknown, kept, PrintingTimes.column(now), PrintingTimes.column(now));
+         UUID.randomUUID().toString(), tenantId, kind, recordId, name, computer, queue, facility, deviceId, actor, deleted, printers, cancelled, unknown, kept, deleted, deleted);
    }
 
 

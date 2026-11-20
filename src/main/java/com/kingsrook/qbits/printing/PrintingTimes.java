@@ -422,10 +422,11 @@ final class PrintingTimes
       }
       if(row.isNull("create_date") || row.isNull("modify_date"))
       {
-         LocalDateTime dated = columns.stems().contains("created") ? column(row.optString("created_at", null)) : null;
+         LocalDateTime created = columns.stems().contains("created") ? column(row.optString("created_at", null)) : null;
+         LocalDateTime dated = created == null ? now() : created;
          update.append(update.isEmpty() ? "" : ", ").append("create_date=COALESCE(create_date, ?), modify_date=COALESCE(modify_date, ?)");
-         assigned.add(dated == null ? now() : dated);
-         assigned.add(dated == null ? now() : dated);
+         assigned.add(dated);
+         assigned.add(dated);
       }
       if(!update.isEmpty())
       {
