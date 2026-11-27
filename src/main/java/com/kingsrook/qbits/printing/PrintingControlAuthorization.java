@@ -56,7 +56,11 @@ public final class PrintingControlAuthorization
       {
          throw new QAuthenticationException("Sign in to continue");
       }
-      new PrintingAdminPermission().checkPermissionsThrowing(new RunBackendStepInput(), null);
+      // A print station is admitted only inside a request that proved its own device; everywhere else the administrator rule stands.
+      if(PrintingStationAuthorization.provedDevice() == null)
+      {
+         new PrintingAdminPermission().checkPermissionsThrowing(new RunBackendStepInput(), null);
+      }
       PrintingProcesses.currentService();
       return QContext.getQSession().getUser().getIdReference();
    }
@@ -79,6 +83,7 @@ public final class PrintingControlAuthorization
       {
          throw new QPermissionDeniedException("Record is not accessible");
       }
+      PrintingStationAuthorization.requireOwn(table, row);
       return row;
    }
 
@@ -120,6 +125,10 @@ public final class PrintingControlAuthorization
    /** The native process permission remains the domain write authority; generic table writes stay disabled. */
    public static void process(String name) throws QException
    {
+      if(PrintingStationAuthorization.isStation())
+      {
+         throw new QPermissionDeniedException("A print station cannot run printing management actions");
+      }
       principal();
       PermissionsHelper.checkProcessPermissionThrowing(new RunBackendStepInput().withProcessName(name), name);
    }

@@ -22,6 +22,11 @@ and operation permissions; socket establishment does not grant permanent rights.
 Session expiry, logout, revocation and permission denial require correction or
 sign-in through the configured QQQ provider. Reconnect cannot bypass them.
 
+A print station holds the connection with the bearer token of its own identity instead of a
+session cookie (exactly one of the two is accepted, and a bearer token only for a station).
+The token is verified again on every frame: when it expires the connection ends, and the
+station reconnects with a new token. See [print station identity](STATION-IDENTITY.md).
+
 Register the route provider alongside the ordinary native QQQ endpoints:
 
 ```java

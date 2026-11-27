@@ -511,6 +511,33 @@ refused with 409.
   application bus, and the claim, the acknowledgement and the connection record on
   PostgreSQL 17 (Testcontainers; Docker required to run the suite).
 
+### A print station signs in as its own identity
+
+Extension 2.5.0; wire v1 and the subprotocol are unchanged, and existing
+connectors and pairings behave as before. A station is an unattended computer beside a
+printer. It no longer has to run under the session of the person who paired it: it can
+authenticate as its own identity, which the host's identity provider issues. See
+[print station identity](docs/STATION-IDENTITY.md).
+
+- New permission `printing_station`. Alone it opens nothing. On the device routes, after the
+  request proves the one device bound to the station's identity, the station may heartbeat,
+  report printers, claim, download and acknowledge its own jobs and answer control commands.
+  Every row it reads must belong to that device; processes, administrative, operator and
+  generic table routes stay closed to it.
+- New process `printingEnrollStation` (printing administrators): a one-use, 15-minute station
+  enrollment code. New route `POST /qqq/v1/qbit/printing/stations/enroll`: the code is the
+  request's authority (no session); the answer carries the device proof and the identity's
+  credential once. A station code cannot pair a person, and a person's code cannot create a
+  station.
+- The host supplies the identities through `PrintingService.withStationIdentities`
+  (`PrintingStationIdentities.issue` / `revoke`). Without it no station code can be created or
+  redeemed (503). Revoking or removing a station's device also revokes its identity; if the
+  provider cannot be reached the action answers 502 and can be repeated.
+- The realtime route accepts exactly one credential: a session cookie, or, for a print
+  station only, an `Authorization: Bearer` token. The token is verified again on every frame.
+- Two additive, nullable columns: `printing_enrollment.station_name` and
+  `printing_device.station_name`, added by `initialize()` or by the host's own migration.
+
 ## 1.1.2
 
 Runtime and publication move to the QRun-IO Gitea Maven registry; no printing contract

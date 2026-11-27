@@ -66,6 +66,11 @@ binds the device to the core user's stable identity. A legacy unbound device can
 be bound only through explicit `/device/bind` with valid proof and native device
 access. Ordinary requests never bind or transfer ownership implicitly.
 
+An unattended print station does not use a person's session. It enrolls with a one-use
+station code at `/stations/enroll` and then authenticates as its own identity, which holds
+`printing_station` and is confined to its own device on the device routes. The host issues
+and revokes that identity. See [print station identity](STATION-IDENTITY.md).
+
 `GET /session` returns the current principal and tenant; valid bound device headers
 add the device identity. Native administration can manage another user's device
 when current permissions allow it, without impersonating that user. Queue clear

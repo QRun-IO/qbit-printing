@@ -82,6 +82,8 @@ public class PrintingProcesses implements BackendStep
       PrintingJobProcesses.register(instance);
       registerProfiles(instance);
       add(instance, "printingEnrollDevice", "Enroll a " + PrintingNames.STATION_LOWER, List.of(PrintingFacilities.field(instance), field("deviceName", "Computer name")));
+      add(instance, "printingEnrollStation", "Enroll a " + PrintingNames.STATION_LOWER + " with its own identity", List.of(PrintingFacilities.field(instance), field("deviceName", "Computer name"),
+         field("stationName", "Station name (lowercase letters, digits and hyphens, for example dock-3)")));
       add(instance, "printingEnablePrinter", "Set " + PrintingNames.PRINTER_LOWER + " approval", List.of(deviceField(), printerField(null), new QFieldMetaData("enabled", QFieldType.BOOLEAN).withLabel("Approved for printing").withIsRequired(true)));
       add(instance, "printingTestZpl", "Print a test label", List.of(deviceField(), printerField("ZPL"), profileField(false)));
       add(instance, "printingTestPdf", "Print a test page", List.of(deviceField(), printerField("PDF"), profileField(true)));
@@ -188,7 +190,7 @@ public class PrintingProcesses implements BackendStep
          .withStep(new QFrontendStepMetaData().withName("details").withLabel(label).withFormFields(fields).withComponent(new QFrontendComponentMetaData().withType(QComponentType.EDIT_FORM)))
          .withStep(new QBackendStepMetaData().withName("execute").withCode(new QCodeReference(PrintingProcesses.class)))
          .withStep(new QFrontendStepMetaData().withName("result").withLabel("Result").withViewFields(List.of(field("result", "Result"))).withComponent(new QFrontendComponentMetaData().withType(QComponentType.VIEW_FORM)));
-      if("printingEnrollDevice".equals(name))
+      if("printingEnrollDevice".equals(name) || "printingEnrollStation".equals(name))
       {
          process.withTableName(PrintingTables.DEVICE).withMinInputRecords(0);
          process.withStep(0, new QBackendStepMetaData().withName("prepareEnrollment").withCode(new QCodeReference(PrepareEnrollment.class)));
@@ -241,16 +243,28 @@ public class PrintingProcesses implements BackendStep
     ***************************************************************************/
    public static PrintingService currentService() throws QException
    {
+      PrintingService service = configuredService();
+      Map<String, List<Serializable>> keys = QContext.getQSession() == null ? null : QContext.getQSession().getSecurityKeyValues();
+      List<Serializable> tenants = keys == null ? null : keys.get("printing_tenant");
+      if(tenants == null || !tenants.contains(service.getTenantId()))
+      {
+         throw new com.kingsrook.qqq.backend.core.exceptions.QPermissionDeniedException(PrintingMessages.notSetUpForPrinting());
+      }
+      return service;
+   }
+
+
+
+   /***************************************************************************
+    ** The current instance's runtime with no session check. Only a request
+    ** that carries its own authority (a station enrollment code) may use it.
+    ***************************************************************************/
+   static PrintingService configuredService() throws QException
+   {
       for(QBitMetaData metadata : QContext.getQInstance().getQBits().values())
       {
          if(metadata.getConfig() instanceof PrintingQBitConfig config && config.getService() != null)
          {
-            Map<String, List<Serializable>> keys = QContext.getQSession() == null ? null : QContext.getQSession().getSecurityKeyValues();
-            List<Serializable> tenants = keys == null ? null : keys.get("printing_tenant");
-            if(tenants == null || !tenants.contains(config.getService().getTenantId()))
-            {
-               throw new com.kingsrook.qqq.backend.core.exceptions.QPermissionDeniedException(PrintingMessages.notSetUpForPrinting());
-            }
             return config.getService();
          }
       }
@@ -276,6 +290,13 @@ public class PrintingProcesses implements BackendStep
                JSONObject enrollment = service.createEnrollment(PrintingFacilities.validate(input.getValueString("facilityId")), input.getValueString("deviceName"),
                   input.getValueString("printingEnrollmentCode"), input.getValueString("printingEnrollmentExpires"));
                output.addValue("result", "Enrollment code: " + enrollment.getString("enrollmentCode") + " (expires " + enrollment.getString("expiresAt") + ")");
+            }
+            case "printingEnrollStation" ->
+            {
+               JSONObject enrollment = service.createEnrollment(PrintingFacilities.validate(input.getValueString("facilityId")), input.getValueString("deviceName"),
+                  input.getValueString("printingEnrollmentCode"), input.getValueString("printingEnrollmentExpires"), service.stationName(input.getValueString("stationName")));
+               output.addValue("result", "Station enrollment code: " + enrollment.getString("enrollmentCode") + " (expires " + enrollment.getString("expiresAt")
+                  + "). Enter it once in the print client on the station; it creates the station's own identity and cannot be used to pair a person.");
             }
             case "printingEnablePrinter" ->
             {
