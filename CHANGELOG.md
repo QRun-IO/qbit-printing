@@ -482,6 +482,62 @@ the driver round a seventh digit where this one drops it. Such a value is left a
 Run again after that, the file dropped no index. `initialize()` of this version was run
 the same way on an empty PostgreSQL database and on one 1.2.0-RC.5 had created.
 
+### Several application nodes
+
+No wire or contract change (extension 2.4.0, wire v1, subprotocol
+unchanged); connectors need no update. Until now the wakeup listeners, the connection
+ownership and the claim gate lived in one JVM, so with two nodes a job accepted on the node
+without the device's socket was never announced, and a claim that reached that node was
+refused with 409.
+
+- Commit wakeups are handed to the application's QQQ realtime bus (in memory on one node; the
+  host's shared bus, such as Redis, on several) as well as to this JVM. The realtime route
+  provider joins the bus at start; hosts add no wiring. The committing request never waits for
+  the transport.
+- A device's one connection is recorded on its row (`realtime_connection_id`, `_node`, `_ready`,
+  `_expires_epoch_ms`, a lease expiry in epoch milliseconds; four additive columns, added by
+  `initialize()` or by the host's own migration; every update of them moves `modify_date`, like
+  every other write) with guarded updates. The claim gate on a node without the socket accepts a claim when the
+  row shows a live, ready connection and the device has applied the current desired state and
+  settings.
+- On every client heartbeat the connection renews its lease and asks the database whether
+  anything was committed that it has not been told, so a wakeup the shared bus lost is late by
+  at most one heartbeat interval (20 seconds by default). An idle heartbeat sends no frame.
+- A device that connects through another node replaces its previous connection there.
+- The QUEUED to CLAIMED update is guarded by the status, in addition to the device row lock.
+- The socket upgrade answers 503, not 403, when the database could not answer during
+  authorization, so a client retries instead of asking a person to sign in.
+- Tests: two services with their own buses and route providers over one database and one
+  application bus, and the claim, the acknowledgement and the connection record on
+  PostgreSQL 17 (Testcontainers; Docker required to run the suite).
+
+### A print station signs in as its own identity
+
+Extension 2.5.0; wire v1 and the subprotocol are unchanged, and existing
+connectors and pairings behave as before. A station is an unattended computer beside a
+printer. It no longer has to run under the session of the person who paired it: it can
+authenticate as its own identity, which the host's identity provider issues. See
+[print station identity](docs/STATION-IDENTITY.md).
+
+- New permission `printing_station`. Alone it opens nothing. On the device routes, after the
+  request proves the one device bound to the station's identity, the station may heartbeat,
+  report printers, claim, download and acknowledge its own jobs and answer control commands.
+  Every row it reads must belong to that device; processes, administrative, operator and
+  generic table routes stay closed to it.
+- New process `printingEnrollStation` (printing administrators): a one-use, 15-minute station
+  enrollment code. New route `POST /qqq/v1/qbit/printing/stations/enroll`: the code is the
+  request's authority (no session); the answer carries the device proof and the identity's
+  credential once. A station code cannot pair a person, and a person's code cannot create a
+  station.
+- The host supplies the identities through `PrintingService.withStationIdentities`
+  (`PrintingStationIdentities.issue` / `revoke`). Without it no station code can be created or
+  redeemed (503). Revoking or removing a station's device also revokes its identity; if the
+  provider cannot be reached the action answers 502 and can be repeated.
+- The realtime route accepts exactly one credential: a session cookie, or, for a print
+  station only, an `Authorization: Bearer` token. The token is verified again on every frame.
+- Two additive, nullable columns: `printing_enrollment.station_name` and
+  `printing_device.station_name`, added by `initialize()` or by the host's own migration.
+
 ## 1.1.2
 
 Runtime and publication move to the QRun-IO Gitea Maven registry; no printing contract

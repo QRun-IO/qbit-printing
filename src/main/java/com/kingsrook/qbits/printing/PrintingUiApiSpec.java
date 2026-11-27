@@ -74,6 +74,8 @@ public abstract class PrintingUiApiSpec extends AbstractJsonEndpointSpec
       return new BasicOperation().withHttpMethod(method).withPath(PrintingUiApi.PREFIX + path)
          .withOperationId("printing" + operation).withShortSummary("Printing " + operation)
          .withLongDescription(operation.startsWith("Operator") ? "Requires a signed-in user session, printing_operator or printing_admin, current tenant and native destination record access. Submissions additionally require printingSubmit process and credential/channel write authority."
+            : "StationEnroll".equals(operation) ? "Redeems a one-use print station enrollment code created by a printing administrator. No session: the code is the authority. Returns the device proof and the station identity's credential once."
+            : path.startsWith("/device/") || "Session".equals(operation) ? "Requires a signed-in session of a printing administrator, or of the print station identity this device enrolled as (printing_station), and native record access. Device operations additionally require secondary device headers bound to this principal. No primary device-bearer authentication."
             : "Requires a signed-in user session, printing_admin permission and native record access. Device operations additionally require secondary device headers bound to this principal. No primary device-bearer authentication.");
    }
 
@@ -139,9 +141,27 @@ public abstract class PrintingUiApiSpec extends AbstractJsonEndpointSpec
    public JsonInput buildInput(Context context) throws Exception
    {
       context.header("Cache-Control", "no-store");
-      if(operation.startsWith("Operator"))
+      String id = context.header(PrintingAgentAuthorization.DEVICE_HEADER);
+      String token = context.header(PrintingAgentAuthorization.TOKEN_HEADER);
+      boolean deviceRoute = path.startsWith("/device/") || ("Session".equals(operation) && (id != null || token != null));
+      String stationDevice = null;
+      if("StationEnroll".equals(operation))
+      {
+         // No session and no principal: the handler redeems the code or refuses.
+         if(context.bodyAsBytes().length > 32768)
+         {
+            throw new PrintingException(413, "Printing request exceeds its size limit");
+         }
+         return super.buildInput(context);
+      }
+      else if(operation.startsWith("Operator"))
       {
          PrintingOperatorAuthorization.principal();
+      }
+      else if(deviceRoute && PrintingStationAuthorization.isStation())
+      {
+         // A print station has no administrator authority: its device proof is what admits it, so it is checked first.
+         stationDevice = PrintingAgentAuthorization.device(id, token, "Bind".equals(operation));
       }
       else
       {
@@ -163,11 +183,9 @@ public abstract class PrintingUiApiSpec extends AbstractJsonEndpointSpec
       {
          throw new QBadRequestException("This operation requires an empty JSON object");
       }
-      String id = context.header(PrintingAgentAuthorization.DEVICE_HEADER);
-      String token = context.header(PrintingAgentAuthorization.TOKEN_HEADER);
-      if(path.startsWith("/device/") || ("Session".equals(operation) && (id != null || token != null)))
+      if(deviceRoute)
       {
-         input.getPathParams().put("_verifiedDevice", PrintingAgentAuthorization.device(id, token, "Bind".equals(operation)));
+         input.getPathParams().put("_verifiedDevice", stationDevice != null ? stationDevice : PrintingAgentAuthorization.device(id, token, "Bind".equals(operation)));
       }
       return input;
    }
@@ -177,6 +195,10 @@ public abstract class PrintingUiApiSpec extends AbstractJsonEndpointSpec
    @Override
    protected Object handle(JsonInput input) throws Exception
    {
+      if("StationEnroll".equals(operation))
+      {
+         return PrintingProcesses.configuredService().enrollStation(new JSONObject(input.getBody())).toMap();
+      }
       PrintingService service = PrintingProcesses.currentService();
       if(operation.startsWith("Operator"))
       {

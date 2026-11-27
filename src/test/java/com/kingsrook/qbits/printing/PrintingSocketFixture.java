@@ -74,6 +74,23 @@ final class PrintingSocketFixture implements WebSocket.Listener, AutoCloseable
    }
 
 
+   /** A print station has no cookie: it holds the channel with the bearer token of its own identity. */
+   static PrintingSocketFixture connectBearer(HttpClient client, String base, String bearer, @Nullable String cookie, String device, String proof) throws Exception
+   {
+      PrintingSocketFixture fixture = new PrintingSocketFixture();
+      WebSocket.Builder builder = client.newWebSocketBuilder().subprotocols(PrintingRealtimeRoutes.SUBPROTOCOL).header("Origin", base)
+         .header("X-QQQ-Client", "api/qqq-print-agent").header("Authorization", "Bearer " + bearer)
+         .header(PrintingAgentAuthorization.DEVICE_HEADER, device).header(PrintingAgentAuthorization.TOKEN_HEADER, proof);
+      if(cookie != null)
+      {
+         builder.header("Cookie", cookie);
+      }
+      fixture.socket = builder.buildAsync(URI.create(base.replace("http:", "ws:") + PrintingRealtimeRoutes.PATH), fixture).get(10, TimeUnit.SECONDS);
+      fixture.initialize();
+      return fixture;
+   }
+
+
    /** Reconcile after the connection's subscription is already registered. */
    void initialize() throws Exception
    {

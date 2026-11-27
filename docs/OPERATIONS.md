@@ -66,6 +66,11 @@ binds the device to the core user's stable identity. A legacy unbound device can
 be bound only through explicit `/device/bind` with valid proof and native device
 access. Ordinary requests never bind or transfer ownership implicitly.
 
+An unattended print station does not use a person's session. It enrolls with a one-use
+station code at `/stations/enroll` and then authenticates as its own identity, which holds
+`printing_station` and is confined to its own device on the device routes. The host issues
+and revokes that identity. See [print station identity](STATION-IDENTITY.md).
+
 `GET /session` returns the current principal and tenant; valid bound device headers
 add the device identity. Native administration can manage another user's device
 when current permissions allow it, without impersonating that user. Queue clear
@@ -184,4 +189,4 @@ cancellation request, not that paper was withdrawn or a physical print was undon
 
 The stable 1.0.0 library and its matching release/registry bytes are published; see [release evidence](RELEASES.md). Local checks cover H2 persistence, native QQQ operations, real HTTP/WebSocket transport, S3-compatible storage and bounded job histories. User-confirmed physical output includes laser PDF and Zebra ZPL/PDF.
 
-A deployment still supplies and validates its own database, S3/IAM, authentication mapping, supervision and printer drivers. PostgreSQL and multiple-node operation are not qualified by the local H2/MinIO fixture. The default real-time bus is in-process; consult [host integration](REALTIME.md) before scaling hosts. These are deployment boundaries, not pending 1.0 publication tasks.
+A deployment still supplies and validates its own database, S3/IAM, authentication mapping, supervision and printer drivers. The local H2/MinIO fixture does not qualify a deployment's PostgreSQL or its several nodes. From the release after 1.1.2 the library itself supports several nodes over one database (wakeups on the application's QQQ realtime bus, the device's connection and the claim gate in the database, proven in-process and on PostgreSQL 17); two real nodes behind a load balancer remain the deployment's own qualification. Read [several application nodes](REALTIME.md#several-application-nodes) before scaling hosts. These are deployment boundaries, not pending 1.0 publication tasks.

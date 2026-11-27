@@ -70,6 +70,7 @@ public class PrintingService
    {
       throw new PrintingException(503, "The host has not registered the realtime printing route provider");
    };
+   private @Nullable PrintingStationIdentities stationIdentities;
 
 
    /** Native claims require a synchronized current-user channel, not a polling fallback. */
@@ -78,6 +79,17 @@ public class PrintingService
    {
       /** Check this connection's authoritative applied state. */
       void requireReady(String device) throws SQLException;
+   }
+
+
+   /***************************************************************************
+    ** The host's issuer of print station identities. Without one there is no
+    ** station enrollment: a station code cannot be created or redeemed.
+    ***************************************************************************/
+   public PrintingService withStationIdentities(PrintingStationIdentities identities)
+   {
+      stationIdentities = java.util.Objects.requireNonNull(identities);
+      return this;
    }
 
 
@@ -121,6 +133,47 @@ public class PrintingService
          requireDevice(connection, device);
          Instant now = Instant.now();
          update(connection, "UPDATE printing_device SET control_last_poll_at=?, control_last_poll_time=?, modify_date=? WHERE tenant_id=? AND id=? AND enabled=1", now.toString(), PrintingTimes.column(now), PrintingTimes.column(now), tenantId, device);
+      }
+   }
+
+
+   /** The durable record of each device's one realtime connection, shared by every node using this database. */
+   PrintingRealtimeConnections realtimeConnections()
+   {
+      return new PrintingRealtimeConnections(dataSource, tenantId);
+   }
+
+
+   /***************************************************************************
+    ** Whether the database holds something a connection has not been told:
+    ** a newer desired state or settings revision than it last sent, a pending
+    ** command, or a job a claim would hand out now. A connection asks on each
+    ** heartbeat, so a commit wakeup that never arrived (it was published on
+    ** another node while the shared bus was unavailable) costs at most one
+    ** heartbeat interval. Read only; it takes no row lock.
+    ***************************************************************************/
+   boolean realtimePending(String deviceId, long sentState, long sentSettings) throws SQLException
+   {
+      try(Connection connection = dataSource.getConnection())
+      {
+         List<JSONObject> rows = query(connection, "SELECT d.dispatch_paused, d.connection_state, d.control_capabilities, d.control_revision, s.realtime_revision FROM printing_device d JOIN printing_settings s ON s.tenant_id=d.tenant_id"
+            + " WHERE d.tenant_id=? AND d.id=? AND d.enabled=1 AND d.revoked_at IS NULL AND d.removed_at IS NULL", tenantId, deviceId);
+         if(rows.isEmpty())
+         {
+            return false;
+         }
+         JSONObject control = rows.getFirst();
+         if(control.getLong("control_revision") != sentState || control.getLong("realtime_revision") != sentSettings)
+         {
+            return true;
+         }
+         if(!query(connection, "SELECT id FROM printing_device_command WHERE tenant_id=? AND device_id=? AND status='PENDING' AND (expires_time>=? OR (expires_time IS NULL AND expires_at>=?)) AND (action<>'REFRESH_INVENTORY' OR ?='CONNECTED') LIMIT 1",
+            tenantId, deviceId, PrintingTimes.now(), Instant.now().toString(), control.getString("connection_state")).isEmpty())
+         {
+            return true;
+         }
+         JSONObject candidate = dispatchCandidate(connection, deviceId, null, control);
+         return candidate != null && mediaSupported(candidate, control);
       }
    }
 
@@ -357,8 +410,12 @@ public class PrintingService
          }
          PrintingAdmission.initialize(connection);
          PrintingDeviceControls.initialize(connection);
+         PrintingRealtimeConnections.initialize(connection);
          update(connection, "ALTER TABLE printing_device ADD COLUMN IF NOT EXISTS bound_user_id VARCHAR(200)");
          dropJobDeviceForeignKey(connection);
+         // Additive and nullable: a station enrollment code names its station, and the device it creates keeps that name.
+         update(connection, "ALTER TABLE printing_enrollment ADD COLUMN IF NOT EXISTS station_name VARCHAR(63)");
+         update(connection, "ALTER TABLE printing_device ADD COLUMN IF NOT EXISTS station_name VARCHAR(63)");
          widenColumn(connection, "printing_device", "name", 1024);
          widenColumn(connection, "printing_enrollment", "device_name", 1024);
          widenColumn(connection, "printing_printer", "name", 1024);
@@ -467,6 +524,7 @@ public class PrintingService
    {
       JSONObject result = new PrintingDeviceControls(dataSource, tenantId).action(deviceId, request, actor);
       realtimeBus.publish(tenantId, deviceId);
+      revokeStationIdentity(deviceId, request);
       return result;
    }
 
@@ -476,6 +534,7 @@ public class PrintingService
    {
       JSONObject result = new PrintingDeviceControls(dataSource, tenantId).action(deviceId, request, actor, authorizedQueue);
       realtimeBus.publish(tenantId, deviceId);
+      revokeStationIdentity(deviceId, request);
       return result;
    }
 
@@ -598,6 +657,48 @@ public class PrintingService
     ***************************************************************************/
    JSONObject createEnrollment(String facilityId, String deviceName, String code, String expires) throws SQLException
    {
+      return createEnrollment(facilityId, deviceName, code, expires, null);
+   }
+
+
+
+   /***************************************************************************
+    ** Issue a single-use enrollment code for a print station: the device that
+    ** redeems it authenticates as its own identity, named here, instead of
+    ** under a person's sign-in. Plaintext is returned only here.
+    ***************************************************************************/
+   public JSONObject createStationEnrollment(String facilityId, String deviceName, String stationName) throws SQLException
+   {
+      return createEnrollment(facilityId, deviceName, secret(), Instant.now().plusSeconds(900).toString(), stationName(stationName));
+   }
+
+
+
+   /***************************************************************************
+    ** A station name is a lowercase identifier (the host builds an account
+    ** name from it), and a station code needs the host's identity issuer.
+    ***************************************************************************/
+   String stationName(@Nullable String stationName)
+   {
+      if(stationIdentities == null)
+      {
+         throw new PrintingException(503, "Print station enrollment is not configured on this host");
+      }
+      if(stationName == null || !stationName.matches("[a-z][a-z0-9-]{0,62}"))
+      {
+         throw new PrintingException(400, "Invalid stationName; use lowercase letters, digits and hyphens, starting with a letter, at most 63 characters");
+      }
+      return stationName;
+   }
+
+
+
+   /***************************************************************************
+    ** One prepared code, for a person's pairing (stationName null) or for a
+    ** print station. The kind is part of the receipt: a replay cannot change it.
+    ***************************************************************************/
+   JSONObject createEnrollment(String facilityId, String deviceName, String code, String expires, @Nullable String stationName) throws SQLException
+   {
       required(facilityId, "facilityId");
       required(deviceName, "deviceName");
       try
@@ -622,7 +723,7 @@ public class PrintingService
             try
             {
                LocalDateTime stamp = PrintingTimes.now();
-               update(connection, "INSERT INTO printing_enrollment (code_hash, tenant_id, facility_id, device_name, expires_at, expires_time, create_date, modify_date) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", hash(code), tenantId, facilityId, deviceName, expires, PrintingTimes.column(expires), stamp, stamp);
+               update(connection, "INSERT INTO printing_enrollment (code_hash, tenant_id, facility_id, device_name, expires_at, expires_time, station_name, create_date, modify_date) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", hash(code), tenantId, facilityId, deviceName, expires, PrintingTimes.column(expires), stationName, stamp, stamp);
             }
             catch(SQLException exception)
             {
@@ -642,7 +743,8 @@ public class PrintingService
          {
             JSONObject old = previous.getFirst();
             if(old.getInt("consumed") != 0 || !tenantId.equals(old.getString("tenant_id")) || !facilityId.equals(old.getString("facility_id"))
-               || !deviceName.equals(old.getString("device_name")) || !Objects.equals(PrintingTimes.column(expires), old.opt("expires_time")))
+               || !deviceName.equals(old.getString("device_name")) || !Objects.equals(PrintingTimes.column(expires), old.opt("expires_time"))
+               || !Objects.equals(stationName, old.optString("station_name", null)))
             {
                throw new PrintingException(409, "Enrollment request was already consumed or changed; restart enrollment");
             }
@@ -669,7 +771,7 @@ public class PrintingService
       {
          String codeHash = hash(required(code, "enrollmentCode"));
          PrintingTimes.sync(connection, PrintingTimes.ENROLLMENT, "tenant_id=? AND code_hash=?", tenantId, codeHash);
-         List<JSONObject> rows = query(connection, "SELECT facility_id FROM printing_enrollment WHERE tenant_id=? AND code_hash=? AND consumed=0 AND expires_time>?", tenantId, codeHash, PrintingTimes.now());
+         List<JSONObject> rows = query(connection, "SELECT facility_id FROM printing_enrollment WHERE tenant_id=? AND code_hash=? AND consumed=0 AND expires_time>? AND station_name IS NULL", tenantId, codeHash, PrintingTimes.now());
          if(rows.isEmpty())
          {
             throw new PrintingException(401, "Enrollment code is invalid or expired");
@@ -696,8 +798,9 @@ public class PrintingService
             List<JSONObject> codes = query(connection, "SELECT * FROM printing_enrollment WHERE code_hash=? AND tenant_id=? FOR UPDATE", codeHash, tenantId);
             Instant now = Instant.now();
             Instant expires = codes.isEmpty() ? null : PrintingTimes.instant(codes.getFirst(), "expires_time");
-            // An expiry that is no time admits nobody.
-            if(codes.isEmpty() || codes.getFirst().getInt("consumed") != 0 || expires == null || !expires.isAfter(PrintingTimes.micros(now)))
+            // An expiry that is no time admits nobody. A station code is redeemed only by enrollStation: it never pairs a device to a person, or to nobody.
+            if(codes.isEmpty() || codes.getFirst().getInt("consumed") != 0 || expires == null || !expires.isAfter(PrintingTimes.micros(now))
+               || codes.getFirst().optString("station_name", null) != null)
             {
                throw new PrintingException(401, "Enrollment code is invalid or expired");
             }
@@ -738,8 +841,154 @@ public class PrintingService
    }
 
 
+   /***************************************************************************
+    ** Redeem a print station's enrollment code: issue the station's identity
+    ** through the host, create the one device bound to it, and return the
+    ** device proof and the identity's credential. Both secrets appear only in
+    ** this response. The code, not a signed-in person, authorizes the request;
+    ** an administrator created it for exactly this purpose.
+    ***************************************************************************/
+   public JSONObject enrollStation(JSONObject request) throws SQLException
+   {
+      PrintingStationIdentities identities = stationIdentities;
+      if(identities == null)
+      {
+         throw new PrintingException(503, "Print station enrollment is not configured on this host");
+      }
+      String codeHash = hash(required(request.optString("enrollmentCode"), "enrollmentCode"));
+      String computerName = required(request.optString("deviceName"), "deviceName");
+      String agentVersion = required(request.optString("agentVersion"), "agentVersion");
+      try(Connection connection = dataSource.getConnection())
+      {
+         connection.setAutoCommit(false);
+         PrintingStationIdentities.Issued issued = null;
+         boolean created = false;
+         try
+         {
+            PrintingTimes.sync(connection, PrintingTimes.ENROLLMENT, "code_hash=? AND tenant_id=?", codeHash, tenantId);
+            List<JSONObject> codes = query(connection, "SELECT * FROM printing_enrollment WHERE code_hash=? AND tenant_id=? FOR UPDATE", codeHash, tenantId);
+            String station = codes.isEmpty() ? null : codes.getFirst().optString("station_name", null);
+            Instant now = Instant.now();
+            Instant expires = station == null ? null : PrintingTimes.instant(codes.getFirst(), "expires_time");
+            // An expiry that is no time admits nobody.
+            if(station == null || codes.getFirst().getInt("consumed") != 0 || expires == null || !expires.isAfter(PrintingTimes.micros(now)))
+            {
+               throw new PrintingException(401, "Enrollment code is invalid or expired");
+            }
+            // One station, one identity, one device. Checked before anything is issued, so a live station's identity is never touched.
+            if(!query(connection, "SELECT id FROM printing_device WHERE tenant_id=? AND station_name=? AND revoked_at IS NULL", tenantId, station).isEmpty())
+            {
+               throw new PrintingException(409, "A print station with this name is already enrolled; revoke its device before enrolling it again");
+            }
+            issued = issueStationIdentity(identities, station);
+            if(!query(connection, "SELECT id FROM printing_device WHERE tenant_id=? AND bound_user_id=? AND revoked_at IS NULL", tenantId, issued.principalId()).isEmpty())
+            {
+               throw new PrintingException(409, "The station identity is already bound to a device");
+            }
+            created = true;
+            String id = UUID.randomUUID().toString();
+            String token = secret();
+            LocalDateTime stamp = PrintingTimes.column(now);
+            update(connection, "INSERT INTO printing_device (id, tenant_id, facility_id, name, agent_version, token_hash, last_seen_at, last_seen_time, enabled, computer_name, bound_user_id, station_name, create_date, modify_date) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)",
+               id, tenantId, codes.getFirst().getString("facility_id"), computerName, agentVersion, hash(token), now.toString(), stamp, computerName, issued.principalId(), station, stamp, stamp);
+            update(connection, "UPDATE printing_enrollment SET consumed=1, modify_date=? WHERE code_hash=?", stamp, codeHash);
+            connection.commit();
+            LOG.info("Enrolled a print station", logPair("deviceId", id), logPair("stationName", station));
+            JSONObject identity = new JSONObject().put("principalId", issued.principalId()).put("username", issued.username()).put("secret", issued.secret())
+               .put("expiresAt", issued.expiresAt() == null ? JSONObject.NULL : issued.expiresAt());
+            return new JSONObject().put("protocolVersion", 1).put("deviceId", id).put("deviceToken", token).put("pollIntervalSeconds", 5).put("station", identity);
+         }
+         catch(Exception exception)
+         {
+            connection.rollback();
+            if(issued != null && created)
+            {
+               // The identity was created for a device that does not exist: end it, so no credential outlives a failed enrollment.
+               try
+               {
+                  identities.revoke(issued.principalId());
+               }
+               catch(Exception revokeFailure)
+               {
+                  LOG.warn("A station identity issued for a failed enrollment could not be revoked; revoke it at the identity provider", logPair("errorType", revokeFailure.getClass().getSimpleName()));
+               }
+            }
+            throw exception;
+         }
+      }
+   }
+
+
+   /** The host's failure never reaches the device as detail; the code stays unconsumed and can be tried again. */
+   private static PrintingStationIdentities.Issued issueStationIdentity(PrintingStationIdentities identities, String station)
+   {
+      try
+      {
+         return java.util.Objects.requireNonNull(identities.issue(station), "The station identity issuer returned nothing");
+      }
+      catch(Exception exception)
+      {
+         LOG.warn("A station identity could not be issued", logPair("stationName", station), logPair("errorType", exception.getClass().getSimpleName()));
+         throw new PrintingException(503, "The station identity could not be issued; try again");
+      }
+   }
+
+
+   /***************************************************************************
+    ** Revoking a station device also ends its identity at the provider, so the
+    ** credential is dead in both places. The device is already revoked here
+    ** when this runs; if the provider cannot be reached the administrator is
+    ** told, and repeating the action repeats only this step.
+    ***************************************************************************/
+   private void revokeStationIdentity(String deviceId, JSONObject request) throws SQLException
+   {
+      if(!"REVOKE".equals(request.optString("action")))
+      {
+         return;
+      }
+      String principal;
+      try(Connection connection = dataSource.getConnection())
+      {
+         List<JSONObject> rows = query(connection, "SELECT bound_user_id FROM printing_device WHERE tenant_id=? AND id=? AND station_name IS NOT NULL AND revoked_at IS NOT NULL", tenantId, deviceId);
+         principal = rows.isEmpty() ? null : rows.getFirst().optString("bound_user_id", null);
+      }
+      if(principal == null)
+      {
+         return;
+      }
+      PrintingStationIdentities identities = stationIdentities;
+      try
+      {
+         if(identities == null)
+         {
+            throw new IllegalStateException("No station identity issuer is configured");
+         }
+         identities.revoke(principal);
+      }
+      catch(Exception exception)
+      {
+         LOG.warn("A revoked station device's identity could not be revoked at the identity provider", logPair("deviceId", deviceId), logPair("errorType", exception.getClass().getSimpleName()));
+         throw new PrintingException(502, "Device access is revoked here, but its station identity could not be revoked at the identity provider. Repeat the action.");
+      }
+   }
+
+
+   /** A print station proves the one device enrolled for its identity; it never binds another. */
+   public void authorizeStation(String deviceId, String token, String principalId) throws SQLException
+   {
+      authorize(deviceId, token, principalId, false, true);
+   }
+
+
    /** Secondary device proof never replaces the caller's native QQQ authentication and row permission. */
    public void authorizeAgent(String deviceId, String token, String principalId, boolean bind) throws SQLException
+   {
+      authorize(deviceId, token, principalId, bind, false);
+   }
+
+
+   /** One locked check of the device proof and of the principal the device is bound to. */
+   private void authorize(String deviceId, String token, String principalId, boolean bind, boolean station) throws SQLException
    {
       if(deviceId == null || token == null || token.length() > 128 || principalId == null || principalId.isBlank() || principalId.length() > 200)
       {
@@ -750,8 +999,10 @@ public class PrintingService
          connection.setAutoCommit(false);
          try
          {
-            List<JSONObject> rows = query(connection, "SELECT token_hash,bound_user_id FROM printing_device WHERE tenant_id=? AND id=? AND enabled=1 AND revoked_at IS NULL FOR UPDATE", tenantId, deviceId);
-            if(rows.isEmpty() || !MessageDigest.isEqual(rows.getFirst().getString("token_hash").getBytes(StandardCharsets.UTF_8), hash(token).getBytes(StandardCharsets.UTF_8)))
+            List<JSONObject> rows = query(connection, "SELECT token_hash,bound_user_id,station_name FROM printing_device WHERE tenant_id=? AND id=? AND enabled=1 AND revoked_at IS NULL FOR UPDATE", tenantId, deviceId);
+            // A station identity uses only a device enrolled as a station, and a person never takes over a station's device.
+            if(rows.isEmpty() || !MessageDigest.isEqual(rows.getFirst().getString("token_hash").getBytes(StandardCharsets.UTF_8), hash(token).getBytes(StandardCharsets.UTF_8))
+               || station != (rows.getFirst().optString("station_name", null) != null))
             {
                throw new PrintingException(403, PrintingMessages.HTTP_STATION_REFUSED);
             }
@@ -1958,6 +2209,26 @@ public class PrintingService
    /** Native adapters authorize one exact job and printer before this locked dispatch transition. */
    public JSONObject claimForJob(String deviceId, @Nullable String authorizedJobId) throws SQLException
    {
+      return claimAttempt(deviceId, authorizedJobId).response();
+   }
+
+
+   /** One claim's wire response, and whether this call moved the job from QUEUED to CLAIMED (false for an empty queue or a replayed assignment). */
+   record ClaimAttempt(JSONObject response, boolean transitioned)
+   {
+   }
+
+
+   /***************************************************************************
+    ** Claim under the device row lock, which serializes every claim, cancel
+    ** and event for the device across all nodes sharing the database. The
+    ** status guard on the update makes the QUEUED to CLAIMED transition
+    ** happen once even for a writer that did not take that lock: a job is
+    ** handed out by exactly one transition, and every later claim replays the
+    ** same assignment until the device records RECEIVED.
+    ***************************************************************************/
+   ClaimAttempt claimAttempt(String deviceId, @Nullable String authorizedJobId) throws SQLException
+   {
       try(Connection connection = dataSource.getConnection())
       {
          connection.setAutoCommit(false);
@@ -1967,32 +2238,30 @@ public class PrintingService
             query(connection, "SELECT id FROM printing_device WHERE id=? FOR UPDATE", deviceId);
             requireDevice(connection, deviceId);
             JSONObject control = query(connection, "SELECT dispatch_paused,connection_state,control_capabilities FROM printing_device WHERE tenant_id=? AND id=?", tenantId, deviceId).getFirst();
-            if(control.getInt("dispatch_paused") == 1 || !"CONNECTED".equals(control.getString("connection_state")))
-            {
-               connection.commit();
-               return new JSONObject().put("job", JSONObject.NULL);
-            }
             // The oldest job first, by its creation date-time; a job queued through a node of the previous version gets its date-time from its text here.
             syncQueue(connection, deviceId);
-            List<JSONObject> candidates = query(connection, "SELECT j." + JOB_COLUMNS.replace(", ", ", j.") + " FROM printing_job j JOIN printing_printer p ON p.device_id=j.device_id AND p.printer_id=j.printer_id WHERE j.tenant_id=? AND j.device_id=? AND p.enabled=1 AND p.available=1 AND p.removed_at IS NULL AND j.status IN ('QUEUED','CLAIMED') AND ((j.format='PDF' AND p.formats LIKE '%\"PDF\"%') OR (j.format='ZPL' AND p.formats LIKE '%\"ZPL\"%'))" + (authorizedJobId == null ? "" : " AND j.id=?") + " ORDER BY j.created_time, j.id LIMIT 1", authorizedJobId == null ? new Object[] { tenantId, deviceId } : new Object[] { tenantId, deviceId, authorizedJobId });
-            if(candidates.isEmpty())
+            JSONObject selected = dispatchCandidate(connection, deviceId, authorizedJobId, control);
+            if(selected == null)
             {
                connection.commit();
-               return new JSONObject().put("job", JSONObject.NULL);
+               return new ClaimAttempt(new JSONObject().put("job", JSONObject.NULL), false);
             }
-            JSONObject selected = candidates.getFirst();
-            if(new JSONObject(selected.getString("options_json")).has("mediaProfile")
-               && !new JSONArray(control.optString("control_capabilities", "[]")).toList().contains("printer-media-v1"))
+            if(!mediaSupported(selected, control))
             {
                throw new PrintingException(409, "This job requires an agent that validates printer media profiles");
             }
+            boolean transitioned = false;
             if("QUEUED".equals(selected.getString("status")))
             {
-               update(connection, "UPDATE printing_job SET status='CLAIMED', modify_date=? WHERE id=?", PrintingTimes.now(), selected.getString("id"));
+               if(update(connection, "UPDATE printing_job SET status='CLAIMED', modify_date=? WHERE id=? AND tenant_id=? AND status='QUEUED'", PrintingTimes.now(), selected.getString("id"), tenantId) != 1)
+               {
+                  throw new PrintingException(409, "The job changed before it could be claimed");
+               }
                selected.put("status", "CLAIMED");
+               transitioned = true;
             }
             connection.commit();
-            return new JSONObject().put("job", job(selected));
+            return new ClaimAttempt(new JSONObject().put("job", job(selected)), transitioned);
          }
          catch(Exception exception)
          {
@@ -2000,6 +2269,32 @@ public class PrintingService
             throw exception;
          }
       }
+   }
+
+
+   /***************************************************************************
+    ** The one job a claim would hand this device now: the oldest QUEUED or
+    ** CLAIMED job for an approved, exposed printer that accepts its format.
+    ** Null while dispatch is paused, the device is asked to disconnect or
+    ** nothing qualifies. The claim and the heartbeat reconciliation share it,
+    ** so a connection is only told about work a claim would return.
+    ***************************************************************************/
+   private @Nullable JSONObject dispatchCandidate(Connection connection, String deviceId, @Nullable String authorizedJobId, JSONObject control) throws SQLException
+   {
+      if(control.getInt("dispatch_paused") == 1 || !"CONNECTED".equals(control.getString("connection_state")))
+      {
+         return null;
+      }
+      List<JSONObject> candidates = query(connection, "SELECT j." + JOB_COLUMNS.replace(", ", ", j.") + " FROM printing_job j JOIN printing_printer p ON p.device_id=j.device_id AND p.printer_id=j.printer_id WHERE j.tenant_id=? AND j.device_id=? AND p.enabled=1 AND p.available=1 AND p.removed_at IS NULL AND j.status IN ('QUEUED','CLAIMED') AND ((j.format='PDF' AND p.formats LIKE '%\"PDF\"%') OR (j.format='ZPL' AND p.formats LIKE '%\"ZPL\"%'))" + (authorizedJobId == null ? "" : " AND j.id=?") + " ORDER BY j.created_time, j.id LIMIT 1", authorizedJobId == null ? new Object[] { tenantId, deviceId } : new Object[] { tenantId, deviceId, authorizedJobId });
+      return candidates.isEmpty() ? null : candidates.getFirst();
+   }
+
+
+   /** A job that names a media profile needs an agent that validates it. */
+   private static boolean mediaSupported(JSONObject job, JSONObject control)
+   {
+      return !new JSONObject(job.getString("options_json")).has("mediaProfile")
+         || new JSONArray(control.optString("control_capabilities", "[]")).toList().contains("printer-media-v1");
    }
 
 

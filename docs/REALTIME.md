@@ -22,6 +22,11 @@ and operation permissions; socket establishment does not grant permanent rights.
 Session expiry, logout, revocation and permission denial require correction or
 sign-in through the configured QQQ provider. Reconnect cannot bypass them.
 
+A print station holds the connection with the bearer token of its own identity instead of a
+session cookie (exactly one of the two is accepted, and a bearer token only for a station).
+The token is verified again on every frame: when it expires the connection ends, and the
+station reconnects with a new token. See [print station identity](STATION-IDENTITY.md).
+
 Register the route provider alongside the ordinary native QQQ endpoints:
 
 ```java
@@ -80,20 +85,84 @@ expansion for legacy submission). Raising a document limit above the running
 transport ceiling requires a host restart or corresponding production ingress
 configuration. Download streaming does not base64-expand documents.
 
-## Host ownership and deployment boundary
+## Several application nodes
 
-Commit wakeups are emitted after SQL commit. A subscription exists before initial
-state reconstruction, closing the empty-claim/reconnect notification race.
-`PrintingRealtimeBus` is an explicit host-owned notification and connection
-ownership seam. The default implementation is in-process; this source does **not**
-provide a distributed broker or claim tested multi-node production support.
+Unreleased (the next release from `main`); 1.1.2 and earlier support one node only.
 
-Use one writer/application host with its configured service/bus. Multiple route
-providers sharing that explicit in-process bus fence a device's prior connection.
-A multi-node deployment needs a host-provided shared implementation preserving
-both post-commit notifications and single-channel ownership, and its own
-qualification. Separate independent service instances do not magically publish
-notifications to one another.
+An application may run as several nodes (pods) over one database, each with its
+own `PrintingService` and its own `PrintingRealtimeRoutes`. A device still holds
+one connection, on one node. Nothing about a connection that another node needs
+is kept in memory:
+
+| What | Where it lives | What another node does with it |
+|---|---|---|
+| Jobs, events, the claim | `printing_job`, `printing_event`; the claim runs under the device row lock and its QUEUED to CLAIMED update is guarded by the status | Claims, cancels and events for one device are serialized across nodes. A job is handed out by exactly one transition; every later claim replays the same assignment until the device records RECEIVED |
+| Which connection holds the device | `printing_device.realtime_connection_id`, `realtime_connection_node`, `realtime_connection_ready`, `realtime_connection_expires_epoch_ms` | The newest connection takes the row. Only the connection named on the row can renew it, mark it ready or clear it, so a late close never removes a replacement. A node that stopped without clearing its row is forgotten when the lease (the heartbeat timeout, 60 seconds by default) runs out |
+| Whether a claim may proceed | the same row, plus `control_applied_revision` against `control_revision` and `realtime_applied_revision` against the settings revision | The node holding the socket answers from the connection itself, as before. Any other node accepts the claim when the row shows a live, ready connection and the device has applied the current desired state and settings; otherwise 409, as before |
+| Commit wakeups | `PrintingRealtimeBus`: delivered to this JVM directly, and handed to the application's QQQ realtime bus (`RealtimeBus.get(instance)`) on channel `qbit-printing` | Each node's bus receives the wakeup and wakes the connection it holds. The message carries the tenant and device identifiers only. Browsers cannot subscribe to that channel: QQQ realtime streams accept only `instance`, `user`, `table` and `record` channels |
+
+The route provider joins the application's realtime bus when it starts
+(`PrintingRealtimeBus.join(instance)`), so a host adds no wiring. On one node
+that bus is QQQ's in-memory bus and behaviour is unchanged. On several nodes
+the host configures a shared realtime bus the way it does for the rest of QQQ
+(for example qbit-redis `RedisQBitConfig.withRealtime`); without one, each
+node's wakeups stay on that node and only the heartbeat reconciliation below
+connects them. A service that publishes but has no route provider (a worker
+process) joins explicitly with the same call.
+
+**The shared bus is best effort, and printing does not depend on it.** A
+wakeup is handed to the bus by a bounded background worker, so the request that
+committed never waits for the transport and a transport failure never fails
+it (`getForwardFailures()` counts wakeups that could not be handed over). On
+every client heartbeat (`PING`, every `heartbeatIntervalSeconds`, 20 by
+default, 5 at the least) the connection renews its lease and asks the database
+whether anything was committed that it has not been told: a newer desired
+state or settings revision than it last sent, a pending command, or a job a
+claim would hand out now. If so it runs the ordinary wakeup. A wakeup the bus
+lost is therefore late by at most one heartbeat interval, never lost; an idle
+device costs a few indexed reads per heartbeat and receives no frame. When the
+transport reports that it may have lost messages (its `resync` hint after a
+reconnect or an overflow), every connection a node holds reconciles at once.
+
+A device that connects through another node replaces its previous connection:
+the row changes hands, the other node is told over the bus and closes the old
+socket, and if the bus is down the old socket's next frame finds the row named
+another connection and closes then.
+
+Delivery guarantee: a job is delivered to its device at least once (the claim
+replays until RECEIVED commits), every event is idempotent by its event id on
+any node, and the server never hands out a job that has been received. The
+client does not submit a job its journal already holds in a final state, and
+reports an interrupted submission as `OUTCOME_UNKNOWN` instead of printing it
+again. Together: never two submissions to the spooler for one job.
+
+The socket upgrade answers 503 when the database could not answer during
+authorization, so a client retries; 401 and 403 remain what they were (sign-in
+required, denied), because a client stops and asks for a person on those.
+
+Hosts that own their schema (no `initialize()` at run time) add the four
+columns themselves before running this version; they are nullable or
+defaulted, so the previous release keeps working on the new schema:
+
+```sql
+ALTER TABLE printing_device ADD COLUMN IF NOT EXISTS realtime_connection_id VARCHAR(36);
+ALTER TABLE printing_device ADD COLUMN IF NOT EXISTS realtime_connection_node VARCHAR(200);
+ALTER TABLE printing_device ADD COLUMN IF NOT EXISTS realtime_connection_ready INTEGER DEFAULT 0 NOT NULL;
+ALTER TABLE printing_device ADD COLUMN IF NOT EXISTS realtime_connection_expires_epoch_ms BIGINT;
+```
+
+`realtime_connection_node` (the node id, a pod name in Kubernetes) is shown on
+the device record as "Realtime connection node". Lease times are epoch
+milliseconds from each node's own clock; nodes are expected to keep ordinary
+clock synchronization.
+
+Verified: `PrintingMultiNodeTest` (two services, buses and route providers over
+one database and one application bus: wake, claim over HTTP on the node
+without the socket, events on either node, the bus losing or refusing every
+message, replacement), `PrintingRealtimeBusTest`, and `PrintingClaimPostgresTest`
+(racing claims, concurrent acknowledgements and the connection record on
+PostgreSQL 17). Not verified: two real processes behind a load balancer, a
+node dying mid-claim, Redis as the transport, and a physical printer.
 
 The existing `/printing/v1` routes remain explicit legacy diagnostic compatibility.
 They are not a real-time fallback and cannot authorize a native bound device.

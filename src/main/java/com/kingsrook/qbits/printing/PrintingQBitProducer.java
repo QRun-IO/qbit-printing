@@ -97,7 +97,7 @@ public class PrintingQBitProducer implements QBitProducer
       config.getService().configureStorage(instance, config.getStorageTableName());
       instance.addQBit(new QBitMetaData().withGroupId("com.kingsrook.qbits").withArtifactId("qbit-printing").withVersion(version()).withNamespace("printing").withConfig(config));
       instance.addSecurityKeyType(new QSecurityKeyType().withName("printing_tenant"));
-      QTableMetaData devices = table(PrintingTables.DEVICE, PrintingNames.STATIONS, List.of("id", "tenant_id", "facility_id", "name", "display_name", "computer_name", "description", "location", "agent_version", "last_seen_time", "removed_time"));
+      QTableMetaData devices = table(PrintingTables.DEVICE, PrintingNames.STATIONS, List.of("id", "tenant_id", "facility_id", "name", "display_name", "computer_name", "description", "location", "agent_version", "last_seen_time", "removed_time", "station_name"));
       devices.withField(new QFieldMetaData("enabled", QFieldType.INTEGER).withLabel("Enabled").withPossibleValueSourceName("printing_enabled"));
       devices.withField(new QFieldMetaData("dispatch_paused", QFieldType.INTEGER).withLabel("Printing paused").withPossibleValueSourceName("printing_paused"));
       devices.withField(new QFieldMetaData("connection_state", QFieldType.STRING).withLabel("Requested connection").withPossibleValueSourceName("printing_connectionState"));
@@ -106,6 +106,7 @@ public class PrintingQBitProducer implements QBitProducer
       devices.withField(new QFieldMetaData("control_version", QFieldType.INTEGER).withLabel("Agent control version"));
       devices.withField(new QFieldMetaData("control_capabilities", QFieldType.STRING).withLabel("Agent control capabilities"));
       devices.withField(new QFieldMetaData("control_last_poll_time", QFieldType.DATE_TIME).withLabel("Last control connection"));
+      devices.withField(new QFieldMetaData("realtime_connection_node", QFieldType.STRING).withLabel("Realtime connection node"));
       devices.withField(new QFieldMetaData("revoked_time", QFieldType.DATE_TIME).withLabel("Access revoked at"));
       devices.withVirtualField(new QVirtualFieldMetaData("device_status", QFieldType.STRING).withLabel(PrintingNames.STATION + " status").withPossibleValueSourceName("printing_deviceStatus").withIsQuerySelectable(true));
       devices.withVirtualField(new QVirtualFieldMetaData("control_status", QFieldType.STRING).withLabel("Control application").withPossibleValueSourceName("printing_controlApplication").withIsQuerySelectable(true));
@@ -148,6 +149,8 @@ public class PrintingQBitProducer implements QBitProducer
          profileTable.getField("location").withMaxLength(512);
       }
       devices.getField("computer_name").withLabel("Computer name").withMaxLength(1024);
+      // Set only on a device enrolled as a print station: it authenticates as its own identity, not as a person.
+      devices.getField("station_name").withLabel("Print station").withMaxLength(63);
       printers.getField("queue_name").withLabel("Windows queue name").withMaxLength(1024);
       jobs.getField("title").withMaxLength(1024);
       binaryValues(instance, "printing_enabled", "Disabled", "Enabled");

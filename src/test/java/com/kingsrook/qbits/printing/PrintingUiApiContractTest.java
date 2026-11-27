@@ -59,9 +59,10 @@ class PrintingUiApiContractTest
       assertEquals(List.of(), UiApiContract.check(generated, Files.readString(contract), Files.readString(baseline), 2,
          "mvnw.cmd -Dtest=PrintingUiApiContractTest -Dprinting.openapi.update=true test"));
       var model = version.generateExtensionOpenAPIModel("qqq", extension);
-      assertEquals(20, model.getPaths().size());
+      assertEquals(21, model.getPaths().size());
       assertTrue(model.getPaths().keySet().stream().allMatch(path -> path.startsWith("/qqq/v1/qbit/printing/")));
-      assertEquals("2.4.0", extension.getSemanticVersion());
+      assertEquals("2.5.0", extension.getSemanticVersion());
+      assertTrue(generated.contains("/qqq/v1/qbit/printing/stations/enroll"));
       assertTrue(generated.contains("X-QQQ-Device-Token"));
       assertTrue(generated.contains("application/octet-stream"));
       assertTrue(generated.contains("principalId"));

@@ -49,14 +49,15 @@ public final class PrintingUiApi
       MiddlewareSpecExtensionsMetaData.ofOrWithNew(instance).withExtension(extension());
    }
 
-   /** Semantic extension 2.0.0 requires authenticated realtime delivery for native claims; 2.1.0 adds the record, table-list and text print processes; 2.2.0 adds printingRenderToPdf, the header/footer values and content sections; 2.3.0 adds authorized operator submission, reported queue-default media and the retained-source facade; 2.4.0 adds the printer-approval-v1 capability and the realtime PRINTERS frame carrying each exposed printer's approval. */
+   /** Semantic extension 2.0.0 requires authenticated realtime delivery for native claims; 2.1.0 adds the record, table-list and text print processes; 2.2.0 adds printingRenderToPdf, the header/footer values and content sections; 2.3.0 adds authorized operator submission, reported queue-default media and the retained-source facade; 2.4.0 adds the printer-approval-v1 capability and the realtime PRINTERS frame carrying each exposed printer's approval; 2.5.0 adds print stations: POST /stations/enroll, and a station identity (printing_station) on the device routes and the realtime channel. */
    public static MiddlewareSpecExtension extension()
    {
-      return new MiddlewareSpecExtension().withName("printing").withSemanticVersion("2.4.0")
-         .withDescription("Native current-user printing with secondary device proof, device-control-v1 and realtime-v1; record, table-list and text printing processes; render to PDF with the app header and footer; least-privilege operator catalog and printer-media-v1; printer-approval-v1 and the realtime PRINTERS approval frame.")
+      return new MiddlewareSpecExtension().withName("printing").withSemanticVersion("2.5.0")
+         .withDescription("Native current-user printing with secondary device proof, device-control-v1 and realtime-v1; record, table-list and text printing processes; render to PDF with the app header and footer; least-privilege operator catalog and printer-media-v1; printer-approval-v1 and the realtime PRINTERS approval frame; print stations that authenticate as their own identity.")
          .withSpec(Session.class)
          .withSpec(Bind.class)
          .withSpec(Enroll.class)
+         .withSpec(StationEnroll.class)
          .withSpec(Heartbeat.class)
          .withSpec(Inventory.class)
          .withSpec(Claim.class)
@@ -156,6 +157,26 @@ public final class PrintingUiApi
       public Enroll()
       {
          super("Enroll", HttpMethod.POST, "/devices/enroll", "EnrollmentRequest", "Enrollment");
+      }
+
+   }
+
+
+   /** Station enrollment endpoint: the one-use station code is the request's authority, so no session is set up. */
+   public static class StationEnroll extends PrintingUiApiSpec
+   {
+      /** Public no-argument constructor required by the core extension registry. */
+      public StationEnroll()
+      {
+         super("StationEnroll", HttpMethod.POST, "/stations/enroll", "EnrollmentRequest", "StationEnrollment");
+      }
+
+
+      /** No QQQ session exists yet: this request is what gives the station its identity. */
+      @Override
+      public boolean isSecured()
+      {
+         return false;
       }
 
    }
