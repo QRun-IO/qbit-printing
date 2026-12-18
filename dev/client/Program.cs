@@ -34,6 +34,10 @@ internal static class Program
    /// <summary>Run the bounded workload or fake-HTTP checks and always signal completion to the launcher.</summary>
    private static async Task<int> Main(string[] args)
    {
+      if(args is ["--session-pilot"])
+      {
+         return await SessionPilot.RunAsync();
+      }
       if(args is ["--check-discovery"])
       {
          await DiscoveryChecks.RunAsync();
@@ -500,7 +504,7 @@ internal static class Program
 
 
    /// <summary>Own the realtime reader, bounded notifications, and negotiated settings.</summary>
-   private sealed class Connection : IAsyncDisposable
+   internal sealed class Connection : IAsyncDisposable
    {
       public required PrintingRealtimeChannel Channel
       {

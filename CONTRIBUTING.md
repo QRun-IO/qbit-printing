@@ -1,6 +1,6 @@
 # Contributing
 
-Use Java 21 and the checked-in Maven 3.9.11 wrapper. Clone `QRun-IO/qqq-print-protocol` as a sibling and check out the protocol commit pinned in `.gitea/workflows/qrun-release.yaml`. See README for the Windows and Unix build commands.
+Use Java 21 and the checked-in Maven 3.9.11 wrapper. The [bundled protocol fixtures](src/test/resources/protocol-fixtures/README.md) include the pinned revision. Contract tests can run without a sibling checkout. See README for the Windows and Unix build commands.
 
 Run `bash ./mvnw -Pui-demo verify` (`.\mvnw.cmd -Pui-demo verify` on Windows), matching the primary CI profile. The validate phase enforces the repository Checkstyle configuration; tests cover real H2 persistence, native QQQ metadata/processes and the public loopback HTTP contract. Add focused coverage for changed behavior. Do not replace spooler acceptance with a physical-print assertion.
 
@@ -20,3 +20,8 @@ uv run --locked --no-sync python .github/scripts/check-script-quality.py
 ```
 
 `check-script-quality.py` fails for any tracked Python outside `.github/scripts/` or any JavaScript/TypeScript (this repository has no tsconfig), and requires Pyright's analyzed-file count to equal the selected scripts. Pyright must run as `pyright -p .github`: it silently skips dot directories from a root config. Documented exceptions: CLI `print` only in `check-*.py`; synthetic test assertions and boundary constants; narrow inline `noqa` comments for fixed no-shell Git/interpreter calls and ordered fail-closed validators. Do not loosen a rule or add a type waiver to pass.
+
+## Submitting changes for QQQ 4.3
+
+Use Conventional Commits. Sign your commits and add a Developer Certificate of Origin (DCO)
+sign-off with `git commit -S -s` if you can [certify your contribution](https://developercertificate.org/).

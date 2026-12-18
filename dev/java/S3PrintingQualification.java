@@ -1,4 +1,9 @@
 /*
+ * Copyright (c) 2026 Kingsrook, LLC
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/*
  * QQQ - Low-code Application Framework for Engineers.
  * Copyright (C) 2026.  Kingsrook, LLC
  * 651 N Broad St Ste 205 # 6917 | Middletown DE 19709 | United States
@@ -177,7 +182,7 @@ public final class S3PrintingQualification
             .put("qualifies", "QQQ StorageAction / AWS SDK v2 S3 data-plane behavior against disposable MinIO")
             .put("doesNotQualify", new JSONArray(List.of("AWS IAM", "remote TLS", "production bucket ownership", "Object Lock/version lifecycle", "remote deployment", "hardware printing")));
          Files.writeString(output.resolve("results.json"), result.toString(2) + "\n");
-         System.out.println("PASS " + CHECKS.length() + " checks; " + DOCUMENTS.length() + " synthetic document round trips");
+         System.getLogger(S3PrintingQualification.class.getName()).log(System.Logger.Level.INFO, "PASS " + CHECKS.length() + " checks; " + DOCUMENTS.length() + " synthetic document round trips");
       }
       finally
       {
@@ -366,13 +371,13 @@ public final class S3PrintingQualification
    /***************************************************************************
     ** Apply a bounded synthetic fixture adjustment with bound values.
     ***************************************************************************/
-   private static void execute(String sql, String... args) throws Exception
+   private static void execute(String sql, Object... args) throws Exception
    {
       try(var c = database.getConnection(); var statement = c.prepareStatement(sql))
       {
          for(int i = 0; i < args.length; i++)
          {
-            statement.setString(i + 1, args[i]);
+            statement.setObject(i + 1, args[i]);
          }
          statement.executeUpdate();
       }

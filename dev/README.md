@@ -7,6 +7,20 @@ Git identifies the checkout. Docker must support Linux/amd64 containers. The fir
 build downloads pinned public images, Maven dependencies and the verified Windows
 Core source archive. Java and .NET run inside Docker; neither host SDK is required.
 
+## Local Print Agent session pilot
+
+Run this separate check from the QBit root with PowerShell 7.4+, Java 21, the .NET SDK pinned in both repositories and a checkout of the agent. The Maven repository must contain the candidate QBit parent and QQQ artifacts. Use `-MavenArguments` for a local Maven repository if necessary.
+
+```powershell
+./dev/Test-AgentSession.ps1 -AgentRoot ../qqq-print-agent
+```
+
+The script builds the production Print Agent Core library with its locked runtime dependencies and a synthetic client. It starts a fresh H2 database in memory and a loopback QQQ server on an ephemeral port. The host and client exchange the generated credentials through private pipes. The pilot leaves a status report in `target/session-pilot`.
+
+The client pairs a device, rejects reuse of the enrollment code, restores its session and checks that claims require a ready realtime connection. It disconnects after claiming a synthetic job, reconnects, verifies the same job and payload, then repeats the simulated receipt. Revocation must block the current device and a fresh attempt to bind it. A separate unbound session must restore before sign-out and fail afterward.
+
+No installed agent, physical printer or Windows spooler participates. This check uses a local password login and simulated spool acceptance. Browser login, provider sign-out, hosted Core.Tests and installation upgrades need separate evidence.
+
 ## Start, test and stop
 
 From the repository root, the default command runs 65 S3 checks and 40 network
@@ -132,14 +146,14 @@ The checked-in `.github/workflows/development.yml` records the former Windows/Li
 Pester, image-build and Docker checks; it is not an active CI guarantee. The
 commands above remain available for intentional local development checks.
 
-Maven Checkstyle checks all four Java fixture sources in `dev/java` and
+Maven Checkstyle checks all Java fixture sources in `dev/java` and
 `dev/native-auth/java` during `validate`. They are deliberately **not** Maven
 compiler sources: the ordinary fixture uses the released QQQ tuple, while the
 native host compiles only inside its explicitly selected candidate image. Both
 server Dockerfiles copy both roots before Maven runs so neither image can skip
 this style coverage.
 
-The ten C# fixture files share `dev/.editorconfig`, strict build properties,
+The C# fixture files share `dev/.editorconfig`, strict build properties,
 central Meziantou 3.0.296, and committed package locks. The existing pinned SDK
 image contains .NET SDK 10.0.403, matching `dev/global.json`. Both image builds
 perform locked, vulnerability-audited restore, warnings-as-errors compilation,

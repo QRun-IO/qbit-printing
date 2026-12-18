@@ -2,6 +2,8 @@
 
 ## Unreleased (1.2.0)
 
+**Local candidate `1.2.0-RC.8`**. Build with QQQ `4.3.0-RC.1` and QBit parent `3.0.0-RC.1`. Use shared Checkstyle 14 and architecture checks. The UI demo uses the BOM-managed frontend `1.0.0-RC.45`. Checkstyle also scans both development source trees.
+
 Print jobs have a real creation date-time. No wire or contract change (extension 2.4.0, wire
 v1, subprotocol unchanged); connectors need no update. **Schema change: a host that owns the
 printing schema must add one column before deploying this version** (below).
