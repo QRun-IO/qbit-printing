@@ -1,0 +1,27 @@
+<!-- Copyright 2026 Kingsrook, LLC -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<settings>
+  <!-- The global settings override must keep Maven's block on external HTTP repositories. -->
+  <mirrors>
+    <mirror>
+      <id>maven-default-http-blocker</id>
+      <mirrorOf>external:http:*</mirrorOf>
+      <url>http://0.0.0.0/</url>
+      <blocked>true</blocked>
+    </mirror>
+  </mirrors>
+  <profiles>
+    <profile>
+      <id>qrun</id>
+      <repositories>
+        <repository>
+          <id>qrun-packages</id>
+          <url>https://git.kof22.com/api/packages/QRun-IO/maven</url>
+          <releases><checksumPolicy>fail</checksumPolicy></releases>
+          <snapshots><enabled>false</enabled></snapshots>
+        </repository>
+      </repositories>
+    </profile>
+  </profiles>
+  <activeProfiles><activeProfile>qrun</activeProfile></activeProfiles>
+</settings>
