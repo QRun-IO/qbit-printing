@@ -21,6 +21,14 @@ flowchart LR
 
 See the [real-time host integration](docs/REALTIME.md), [screen walkthrough](docs/UI-WALKTHROUGH.md), [storage and retention](docs/STORAGE-AND-RETENTION.md), [operations and troubleshooting](docs/OPERATIONS.md), [contributing](CONTRIBUTING.md), [security reporting](SECURITY.md), [changelog](CHANGELOG.md), and [Apache-2.0 license](LICENSE).
 
+Both server images can use the KOF Maven Central mirror. With the mirror enabled, the printing
+module also reads its parent and QQQ releases from the separate QRun registry. On the KOF network, add
+`--secret id=kof-maven,src="$KOF_MAVEN_SETTINGS"` to each Docker build. Set `KOF_MAVEN_SETTINGS`
+to the absolute path of the public mirror XML from `agent-config/home/kof-central.xml`.
+Use only that credential-free file. The shared KOF container workflow supplies it automatically.
+Other builds keep their existing repositories. For Compose, add `kof-maven` to the service's
+`build.secrets` and set the top-level `secrets.kof-maven.file` to the same path.
+
 ## Local development
 
 Start an isolated native QQQ application, MinIO and optional Authentik with the

@@ -2,6 +2,8 @@
 
 ## Unreleased (1.2.0)
 
+- Both development server images can resolve Central artifacts through KOF with the BuildKit `kof-maven` secret.
+
 Print jobs have a real creation date-time. No wire or contract change (extension 2.4.0, wire
 v1, subprotocol unchanged); connectors need no update. **Schema change: a host that owns the
 printing schema must add one column before deploying this version** (below).
